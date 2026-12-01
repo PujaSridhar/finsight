@@ -49,7 +49,11 @@ case "${1:-check}" in
     # keep that torch build while the rest installs
     "$TRAIN_VENV/bin/python" -c "import torch; print('torch==' + torch.__version__)" > "$FINSIGHT_ROOT/torch-constraint.txt"
     "$TRAIN_VENV/bin/pip" install -q -r requirements.txt -r requirements-dev.txt -c "$FINSIGHT_ROOT/torch-constraint.txt"
-    "$TRAIN_VENV/bin/python" -c "import torch, transformers, peft, bitsandbytes; print('torch', torch.__version__, 'cuda', torch.version.cuda, '| transformers', transformers.__version__, '| peft', peft.__version__)"
+    "$TRAIN_VENV/bin/python" -c "import torch, transformers, peft, bitsandbytes, sentencepiece, google.protobuf; print('torch', torch.__version__, 'cuda', torch.version.cuda, '| transformers', transformers.__version__, '| peft', peft.__version__)"
+    # the tokenizer is what the job loads first; check it loads offline from the cache (skipped before download)
+    if [ -d "$HF_HOME/hub/models--${MODEL_ID//\//--}" ]; then
+      HF_HUB_OFFLINE=1 "$TRAIN_VENV/bin/python" -c "from transformers import AutoTokenizer; import os; AutoTokenizer.from_pretrained(os.environ['MODEL_ID']); print('tokenizer: loads')"
+    fi
     ;;
   serve-env)
     [ -x "$SERVE_VENV/bin/python" ] || "$PYTHON_BIN" -m venv "$SERVE_VENV"
