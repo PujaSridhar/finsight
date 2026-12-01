@@ -162,3 +162,11 @@ def test_status_hides_the_banner(monkeypatch, capsys):
     helper.main(["--user", "abc123", "status"])
     out = capsys.readouterr().out
     assert "finsight-train" in out and "Ubuntu" not in out
+
+
+def test_tokenizer_dependencies_are_installed_everywhere():
+    # A fresh venv without these can't load Mistral's tokenizer (the first A100 job stopped there).
+    for req in ("requirements.txt", "requirements-serve.txt"):
+        text = (ROOT / req).read_text()
+        assert "sentencepiece" in text and "protobuf" in text, req
+    assert "sentencepiece, google.protobuf" in (ROOT / "slurm" / "setup.sh").read_text()
