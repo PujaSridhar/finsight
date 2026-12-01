@@ -108,7 +108,8 @@ characters came to ~4,000 tokens and didn't fit the T4 training length). That ke
 a figure elsewhere (say, in a segment table) is dropped at build time and could be missed at serving time.
 
 **JSON out, no reasoning steps.** The QA warm-up task trains step-by-step answers; this task does not. The output
-is ~50 tokens, which is most of why a 7B model can answer in about a second once the prompt is read. Accuracy
+is ~65 tokens, which keeps generation short. (Measured on a T4 with 4-bit `transformers`, one release at a time,
+an answer took about 30 s at the median; vLLM serving on the A100 is the next measurement.) Accuracy
 comes from the fine-tuning instead of from long generations.
 
 **Same prompt for every system.** Base, RAG, fine-tuned and hosted models all get the same instruction, so the
