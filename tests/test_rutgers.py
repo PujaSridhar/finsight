@@ -96,3 +96,69 @@ def test_wait_rejects_a_placeholder_job_id():
 def test_job_scripts_let_the_cluster_choose_cpus():
     for job in ("slurm/train_a100.sbatch", "slurm/serve_eval_a100.sbatch"):
         assert "cpus-per-task" not in (ROOT / job).read_text()
+
+
+BANNER = """-----------------------------------------------------------------------------
+Ubuntu 24.04.4 LTS 7.0.0-43-generic
+-----------------------------------------------------------------------------
+CPU Info:       AMD EPYC 7313 16-Core Processor - 64 cores
+CUDA Driver:    12.9.2           GPUs: 8x NVIDIA RTX A4500
+A T T E N T I O N:
+- If you run CPU/Memory intensive or Long jobs, see the CS docs
+-----------------------------------------------------------------------------
+"""
+
+
+def test_strip_banner_keeps_only_the_script_output():
+    helper = load_helper()
+    assert helper.strip_banner(BANNER + helper.OUTPUT_MARKER + "\nRUNNING\n") == "RUNNING\n"
+    assert helper.strip_banner(BANNER + helper.OUTPUT_MARKER + "\n") == ""
+    assert helper.strip_banner("RUNNING\n") == "RUNNING\n"  # no marker: left as it is
+
+
+def test_job_state_reads_slurm_words_only():
+    helper = load_helper()
+    assert helper.job_state("RUNNING\n") == "RUNNING"
+    assert helper.job_state("  CANCELLED by 123\n") == "CANCELLED"
+    assert helper.job_state("") == ""
+    assert helper.job_state(BANNER) == ""  # a banner that slipped through is not a state
+
+
+def fake_ssh(helper, monkeypatch, outputs):
+    """Every remote call returns the next stdout, with the login banner in front, as the cluster does."""
+    calls = []
+
+    def run(argv, input=None, text=True, check=True, stdout=None, stderr=None):
+        calls.append(argv[-1])
+        out = BANNER + (helper.OUTPUT_MARKER + "\n" if helper.OUTPUT_MARKER in argv[-1] else "") + outputs.pop(0)
+        return subprocess.CompletedProcess(argv, 0, stdout=out if stdout else None, stderr="")
+
+    monkeypatch.setattr(helper.subprocess, "run", run)
+    monkeypatch.setattr(helper.time, "sleep", lambda s: None)
+    return calls
+
+
+def test_wait_sees_through_the_banner_and_ends(monkeypatch, capsys):
+    helper = load_helper()
+    # two polls while running, then gone from squeue; sacct says COMPLETED; then the log tail.
+    fake_ssh(helper, monkeypatch, ["RUNNING\n", "RUNNING\n", "", "COMPLETED\n", "done: adapter in x\n"])
+    helper.main(["--user", "abc123", "wait", "1543292"])
+    out = capsys.readouterr().out
+    assert out.count("job 1543292: RUNNING") == 1
+    assert "job 1543292 ended: COMPLETED" in out
+    assert "Ubuntu" not in out and "ATTENTION" not in out.replace(" ", "")
+
+
+def test_submit_reads_job_id_after_banner(monkeypatch, capsys):
+    helper = load_helper()
+    fake_ssh(helper, monkeypatch, ["1543292\n"])
+    helper.main(["--user", "abc123", "submit", "train", "--gpu", "a100:1"])
+    assert "submitted train as job 1543292" in capsys.readouterr().out
+
+
+def test_status_hides_the_banner(monkeypatch, capsys):
+    helper = load_helper()
+    fake_ssh(helper, monkeypatch, ["   1543292  finsight-train  RUNNING\n"])
+    helper.main(["--user", "abc123", "status"])
+    out = capsys.readouterr().out
+    assert "finsight-train" in out and "Ubuntu" not in out
