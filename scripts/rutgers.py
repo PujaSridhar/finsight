@@ -39,6 +39,20 @@ PUSH_EXCLUDES = [".git/", "data/", "outputs/", "results/", "slurm-logs/", "logs/
                  ".venv/", "venv/", "__pycache__/", ".pytest_cache/", ".ipynb_checkpoints/", "*.pyc"]
 DATA_FILES = ("train.jsonl", "val.jsonl", "test_earnings.jsonl")
 JOBS = {"train": "slurm/train_a100.sbatch", "serve-eval": "slurm/serve_eval_a100.sbatch"}
+OUTPUT_MARKER = "__finsight_output__"
+SLURM_STATES = {"PENDING", "RUNNING", "CONFIGURING", "COMPLETING", "COMPLETED", "FAILED", "CANCELLED", "TIMEOUT",
+                "PREEMPTED", "NODE_FAIL", "OUT_OF_MEMORY", "SUSPENDED", "REQUEUED", "RESIZING", "BOOT_FAIL",
+                "DEADLINE", "STOPPED", "SIGNALING", "STAGE_OUT", "REVOKED", "SPECIAL_EXIT", "RESV_DEL_HOLD",
+                "REQUEUE_FED", "REQUEUE_HOLD"}
+
+
+def strip_banner(stdout: str) -> str:
+    """What a remote script printed after OUTPUT_MARKER; the login banner comes before it."""
+    lines = stdout.splitlines(keepends=True)
+    for i in range(len(lines) - 1, -1, -1):
+        if lines[i].strip() == OUTPUT_MARKER:
+            return "".join(lines[i + 1:])
+    return stdout
 
 
 class Cluster:
@@ -58,13 +72,14 @@ class Cluster:
         return ["ssh", *opts]
 
     def _run(self, argv: list[str], *, stdin: str | None = None, capture: bool = False,
-             check: bool = True, show: str | None = None) -> subprocess.CompletedProcess:
+             check: bool = True, show: str | None = None, capture_stderr: bool = False) -> subprocess.CompletedProcess:
         if self.dry_run:
             print("+", show or " ".join(shlex.quote(a) for a in argv))
             return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
         try:
             return subprocess.run(argv, input=stdin, text=True, check=check,
-                                  stdout=subprocess.PIPE if capture else None)
+                                  stdout=subprocess.PIPE if capture else None,
+                                  stderr=subprocess.PIPE if capture_stderr else None)
         except subprocess.CalledProcessError as e:
             if e.returncode == 255 and argv[0] == "ssh":
                 sys.exit("SSH failed. If the connection expired, run `python scripts/rutgers.py connect` again "
@@ -72,13 +87,28 @@ class Cluster:
             raise
 
     def remote(self, script: str, *, stdin: str | None = None, capture: bool = False,
-               check: bool = True) -> subprocess.CompletedProcess:
-        """Run a bash script on the login node, with FINSIGHT_ROOT set and the profile loaded."""
+               check: bool = True, quiet: bool = False) -> subprocess.CompletedProcess:
+        """Run a bash script on the login node, with FINSIGHT_ROOT set and the profile loaded.
+
+        The iLab login profile prints a system-info banner on every login shell. With capture=True, stdout holds
+        only what the script printed (everything before a marker line is dropped). quiet=True also captures
+        stderr, for polls whose banner would otherwise repeat on screen."""
         root = self.root_setting or DEFAULT_ROOT
-        full = f'export FINSIGHT_ROOT="{root}"; {script}'
+        marker = f"echo {OUTPUT_MARKER}; " if capture else ""
+        full = f'export FINSIGHT_ROOT="{root}"; {marker}{script}'
         argv = [*self.ssh_cmd(), self.target, "bash -lc " + shlex.quote(full)]
-        return self._run(argv, stdin=stdin, capture=capture, check=check,
-                         show=f"ssh {self.target} {shlex.quote(full)}")
+        out = self._run(argv, stdin=stdin, capture=capture, check=check, capture_stderr=quiet,
+                        show=f"ssh {self.target} {shlex.quote(full)}")
+        if capture and out.stdout is not None:
+            out.stdout = strip_banner(out.stdout)
+        return out
+
+    def show(self, script: str) -> subprocess.CompletedProcess:
+        """Run a script and print its output without the login banner; errors still reach the screen."""
+        out = self.remote(script, capture=True, check=False)
+        if out.stdout:
+            print(out.stdout, end="" if out.stdout.endswith("\n") else "\n")
+        return out
 
     @property
     def root(self) -> str:
@@ -131,7 +161,7 @@ def cmd_connect(c: Cluster, args) -> None:
 
 def cmd_check(c: Cluster, args) -> None:
     c._run(["ssh", "-o", f"ControlPath={CONTROL_PATH}", "-O", "check", c.target])
-    c.remote(c.in_repo("bash slurm/setup.sh check") + ' 2>/dev/null || echo "repo not pushed yet"', check=False)
+    c.show(c.in_repo("bash slurm/setup.sh check") + ' 2>/dev/null || echo "repo not pushed yet"')
 
 
 def cmd_disconnect(c: Cluster, args) -> None:
@@ -150,7 +180,7 @@ def cmd_push(c: Cluster, args) -> None:
     if data:
         c.remote('mkdir -p "$FINSIGHT_ROOT/repo/data/earnings"')
         c.rsync(f"{data}/", f"{c.target}:{c.repo}/data/earnings/")
-    c.remote(c.in_repo("bash slurm/setup.sh check"), check=False)
+    c.show(c.in_repo("bash slurm/setup.sh check"))
 
 
 def cmd_setup(c: Cluster, args) -> None:
@@ -168,7 +198,7 @@ def cmd_download(c: Cluster, args) -> None:
 
 
 def cmd_gpus(c: Cluster, args) -> None:
-    c.remote('sinfo -o "%25N %10T %40f %30G" | sort -u', check=False)
+    c.show('sinfo -o "%25N %10T %40f %30G" | sort -u')
 
 
 def parse_job_id(stdout: str) -> int | None:
@@ -207,11 +237,10 @@ def cmd_submit(c: Cluster, args) -> None:
 
 def cmd_status(c: Cluster, args) -> None:
     if args.job_id:
-        c.remote(f"squeue -j {int(args.job_id)} -o '%.10i %.20j %.8T %.10M %.6D %R'; "
-                 f"sacct -j {int(args.job_id)} -X -o JobID,JobName%20,State,Elapsed,ExitCode,AllocTRES%40",
-                 check=False)
+        c.show(f"squeue -j {int(args.job_id)} -o '%.10i %.20j %.8T %.10M %.6D %R'; "
+               f"sacct -j {int(args.job_id)} -X -o JobID,JobName%20,State,Elapsed,ExitCode,AllocTRES%40")
     else:
-        c.remote("squeue -u $USER -o '%.10i %.20j %.8T %.10M %.6D %R'", check=False)
+        c.show("squeue -u $USER -o '%.10i %.20j %.8T %.10M %.6D %R'")
 
 
 def _job_log(job_id: int) -> str:
@@ -220,16 +249,25 @@ def _job_log(job_id: int) -> str:
 
 def cmd_logs(c: Cluster, args) -> None:
     job = int(args.job_id)
-    c.remote(f'f=$({_job_log(job)}); if [ -n "$f" ]; then tail -n {int(args.lines)} "$f"; '
-             f'else echo "no log yet for job {job} (still pending?)"; fi', check=False)
+    c.show(f'f=$({_job_log(job)}); if [ -n "$f" ]; then tail -n {int(args.lines)} "$f"; '
+           f'else echo "no log yet for job {job} (still pending?)"; fi')
+
+
+def job_state(stdout: str | None) -> str:
+    """A Slurm state word (PENDING, RUNNING, COMPLETED, CANCELLED by ...) from squeue/sacct output, or ''."""
+    for line in (stdout or "").splitlines():
+        words = line.split()
+        if words and words[0] in SLURM_STATES:
+            return words[0]
+    return ""
 
 
 def cmd_wait(c: Cluster, args) -> None:
     job = int(args.job_id)
     last = None
     while True:
-        out = c.remote(f"squeue -h -j {job} -o %T 2>/dev/null", capture=True, check=False)
-        state = (out.stdout or "").strip()
+        out = c.remote(f"squeue -h -j {job} -o %T 2>/dev/null", capture=True, check=False, quiet=True)
+        state = job_state(out.stdout)
         if c.dry_run:
             break
         if not state:
@@ -238,10 +276,10 @@ def cmd_wait(c: Cluster, args) -> None:
             print(f"{time.strftime('%H:%M:%S')} job {job}: {state}", flush=True)
             last = state
         time.sleep(args.every)
-    final = c.remote(f"sacct -j {job} -X -n -o State%20", capture=True, check=False)
-    state = (final.stdout or "").strip().split()[0] if (final.stdout or "").strip() else "UNKNOWN"
+    final = c.remote(f"sacct -j {job} -X -n -o State%20", capture=True, check=False, quiet=True)
+    state = job_state(final.stdout) or "UNKNOWN"
     if state == "UNKNOWN":  # no accounting on this cluster: the job scripts end their log with "done:"
-        log = c.remote(f'f=$({_job_log(job)}); tail -n 1 "$f" 2>/dev/null', capture=True, check=False)
+        log = c.remote(f'f=$({_job_log(job)}); tail -n 1 "$f" 2>/dev/null', capture=True, check=False, quiet=True)
         state = "COMPLETED" if (log.stdout or "").startswith("done:") else "UNKNOWN"
     print(f"job {job} ended: {state}")
     args.lines = 40
