@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import argparse
 import os
+import re
 import shlex
 import subprocess
 import sys
@@ -52,7 +53,8 @@ class Cluster:
         opts = ["-o", f"ControlPath={CONTROL_PATH}"]
         if not interactive:
             # Reuse the connection `connect` opened; fail fast instead of prompting for a password.
-            opts += ["-o", "ControlMaster=no", "-o", "BatchMode=yes"]
+            # LogLevel=QUIET keeps ssh's own notices out of output that is parsed (like the job id).
+            opts += ["-o", "ControlMaster=no", "-o", "BatchMode=yes", "-o", "LogLevel=QUIET"]
         return ["ssh", *opts]
 
     def _run(self, argv: list[str], *, stdin: str | None = None, capture: bool = False,
@@ -169,6 +171,18 @@ def cmd_gpus(c: Cluster, args) -> None:
     c.remote('sinfo -o "%25N %10T %40f %30G" | sort -u', check=False)
 
 
+def parse_job_id(stdout: str) -> int | None:
+    """The job id from `sbatch --parsable` output ("1234" or "1234;cluster").
+
+    A login shell can print a banner on stdout too (iLab prints a line of dashes), so take the last line that is
+    a job id rather than simply the last line."""
+    for line in reversed(stdout.splitlines()):
+        m = re.fullmatch(r"\s*(\d+)(;\S+)?\s*", line)
+        if m:
+            return int(m.group(1))
+    return None
+
+
 def cmd_submit(c: Cluster, args) -> None:
     env = []
     if args.job == "train":
@@ -178,9 +192,14 @@ def cmd_submit(c: Cluster, args) -> None:
         env.append(f"ADAPTER={shlex.quote(args.adapter)}")
     script = c.in_repo(f"mkdir -p slurm-logs && {' '.join(env)} sbatch --parsable -G {shlex.quote(args.gpu)} "
                        f"{JOBS[args.job]}")
-    out = c.remote(script, capture=True)
+    out = c.remote(script, capture=True, check=False)
     if not c.dry_run:
-        job_id = out.stdout.strip().splitlines()[-1].split(";")[0]
+        job_id = parse_job_id(out.stdout)
+        if out.returncode != 0 or job_id is None:
+            # sbatch's own error is already on screen (stderr is not captured); show what came back on stdout too.
+            if out.stdout.strip():
+                print(out.stdout.strip())
+            sys.exit(f"sbatch did not submit the {args.job} job (exit code {out.returncode}); see the error above.")
         print(f"submitted {args.job} as job {job_id}")
         print(f"  watch it:  python scripts/rutgers.py wait {job_id}")
         print(f"  log:       python scripts/rutgers.py logs {job_id}")
@@ -290,18 +309,18 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--adapter", default="outputs/finsight-earnings-a100/final")
     p.set_defaults(fn=cmd_submit)
     p = sub.add_parser("status", help="squeue / sacct")
-    p.add_argument("job_id", nargs="?")
+    p.add_argument("job_id", nargs="?", type=int, help="the number submit printed")
     p.set_defaults(fn=cmd_status)
     p = sub.add_parser("logs", help="tail a job's log")
-    p.add_argument("job_id")
+    p.add_argument("job_id", type=int, help="the number submit printed, e.g. 123456")
     p.add_argument("-n", "--lines", type=int, default=60)
     p.set_defaults(fn=cmd_logs)
     p = sub.add_parser("wait", help="poll until the job ends")
-    p.add_argument("job_id")
+    p.add_argument("job_id", type=int, help="the number submit printed, e.g. 123456")
     p.add_argument("--every", type=int, default=120, help="seconds between checks")
     p.set_defaults(fn=cmd_wait)
     p = sub.add_parser("cancel", help="scancel a job")
-    p.add_argument("job_id")
+    p.add_argument("job_id", type=int, help="the number submit printed, e.g. 123456")
     p.set_defaults(fn=cmd_cancel)
     p = sub.add_parser("fetch", help="copy the trained adapter and results back")
     p.add_argument("--run", default="outputs/finsight-earnings-a100")

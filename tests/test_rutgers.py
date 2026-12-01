@@ -1,8 +1,10 @@
 """The Rutgers Slurm helper and the A100 config: checked without a cluster (--dry-run prints the commands)."""
 
 import importlib.util
+import subprocess
 from pathlib import Path
 
+import pytest
 import yaml
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -55,3 +57,42 @@ def test_job_scripts_exist():
         text = (ROOT / script).read_text()
         assert text.startswith("#!/bin/bash -l")
         assert "HF_HUB_OFFLINE=1" in text
+
+
+def test_job_id_ignores_login_banner():
+    helper = load_helper()
+    banner = "-" * 76
+    assert helper.parse_job_id(f"{banner}\n123456\n{banner}\n") == 123456
+    assert helper.parse_job_id("98765;rlab\n") == 98765
+    assert helper.parse_job_id(f"{banner}\n") is None
+    assert helper.parse_job_id("") is None
+
+
+def test_submit_stops_when_sbatch_fails(monkeypatch, capsys):
+    helper = load_helper()
+    banner = "-" * 76
+    monkeypatch.setattr(helper.Cluster, "remote", lambda self, script, **kw: subprocess.CompletedProcess(
+        [], 1, stdout=banner + "\n", stderr=""))
+    with pytest.raises(SystemExit) as e:
+        helper.main(["--user", "abc123", "submit", "train", "--gpu", "a100:1"])
+    assert "did not submit" in str(e.value)
+    assert "submitted" not in capsys.readouterr().out
+
+
+def test_submit_prints_the_numeric_job_id(monkeypatch, capsys):
+    helper = load_helper()
+    monkeypatch.setattr(helper.Cluster, "remote", lambda self, script, **kw: subprocess.CompletedProcess(
+        [], 0, stdout="-" * 76 + "\n4242\n", stderr=""))
+    helper.main(["--user", "abc123", "submit", "train", "--gpu", "a100:1"])
+    assert "submitted train as job 4242" in capsys.readouterr().out
+
+
+def test_wait_rejects_a_placeholder_job_id():
+    helper = load_helper()
+    with pytest.raises(SystemExit):
+        helper.main(["--user", "abc123", "--dry-run", "wait", "JOBNUMBER"])
+
+
+def test_job_scripts_let_the_cluster_choose_cpus():
+    for job in ("slurm/train_a100.sbatch", "slurm/serve_eval_a100.sbatch"):
+        assert "cpus-per-task" not in (ROOT / job).read_text()

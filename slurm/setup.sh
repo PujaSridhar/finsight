@@ -10,13 +10,45 @@ here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "$here/env.sh"
 cd "$FINSIGHT_REPO"
 
+# The CUDA version the GPU driver supports, as nvidia-smi reports it (e.g. 12.9). Login nodes have the same
+# driver as the GPU nodes; if this one has no nvidia-smi, ask a GPU node.
+driver_cuda() {
+  local v
+  v="$(nvidia-smi 2>/dev/null | grep -o 'CUDA Version: [0-9.]*' | grep -o '[0-9.]*$' || true)"
+  [ -n "$v" ] || v="$(srun -G 1 -t 2 nvidia-smi 2>/dev/null | grep -o 'CUDA Version: [0-9.]*' | grep -o '[0-9.]*$' || true)"
+  echo "${v:-12.8}"
+}
+
+# PyTorch's wheel index for the newest CUDA build the driver can run.
+torch_index_for_driver() {
+  local v major minor tag
+  v="$(driver_cuda)"; major="${v%%.*}"; minor="${v#*.}"; minor="${minor%%.*}"
+  if [ "$major" -ge 13 ]; then tag=cu130
+  elif [ "$major" -eq 12 ] && [ "$minor" -ge 8 ]; then tag=cu128
+  elif [ "$major" -eq 12 ] && [ "$minor" -ge 6 ]; then tag=cu126
+  else echo "GPU driver supports CUDA $v; PyTorch needs 12.6 or newer" >&2; exit 1
+  fi
+  echo "https://download.pytorch.org/whl/$tag"
+}
+
 case "${1:-check}" in
   env)
     [ -x "$TRAIN_VENV/bin/python" ] || "$PYTHON_BIN" -m venv "$TRAIN_VENV"
     "$TRAIN_VENV/bin/pip" install -q --upgrade pip
-    # torch first (the CUDA 12.x wheel carries its own CUDA runtime; CS machines need driver support for 12.6+)
-    "$TRAIN_VENV/bin/pip" install -q "torch>=2.5"
-    "$TRAIN_VENV/bin/pip" install -q -r requirements.txt -r requirements-dev.txt
+    # torch first, built for a CUDA version the GPU driver supports. The default PyPI wheel can be built for a
+    # newer CUDA than the cluster's driver (then the job finds no GPU), so take it from PyTorch's index for the
+    # driver's CUDA version. Override with TORCH_INDEX=https://download.pytorch.org/whl/cuXYZ if needed.
+    torch_index="${TORCH_INDEX:-$(torch_index_for_driver)}"
+    want="${torch_index##*/}"   # e.g. cu128
+    have="$("$TRAIN_VENV/bin/python" -c "import torch; print('cu' + (torch.version.cuda or '').replace('.', ''))" 2>/dev/null || true)"
+    echo "GPU driver supports CUDA $(driver_cuda); torch build wanted: $want; installed: ${have:-none}"
+    if [ "$have" != "$want" ]; then
+      "$TRAIN_VENV/bin/pip" uninstall -q -y torch 2>/dev/null || true
+      "$TRAIN_VENV/bin/pip" install -q torch --index-url "$torch_index"
+    fi
+    # keep that torch build while the rest installs
+    "$TRAIN_VENV/bin/python" -c "import torch; print('torch==' + torch.__version__)" > "$FINSIGHT_ROOT/torch-constraint.txt"
+    "$TRAIN_VENV/bin/pip" install -q -r requirements.txt -r requirements-dev.txt -c "$FINSIGHT_ROOT/torch-constraint.txt"
     "$TRAIN_VENV/bin/python" -c "import torch, transformers, peft, bitsandbytes; print('torch', torch.__version__, 'cuda', torch.version.cuda, '| transformers', transformers.__version__, '| peft', peft.__version__)"
     ;;
   serve-env)

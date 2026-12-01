@@ -4,7 +4,6 @@
 # Needs: bash slurm/setup.sh serve-env (once). The server stops when the job ends.
 #SBATCH --job-name=finsight-serve-eval
 #SBATCH --output=slurm-logs/%x-%j.out
-#SBATCH --cpus-per-task=8
 #SBATCH --mem=48g
 set -euo pipefail
 source slurm/env.sh
