@@ -77,11 +77,16 @@ instead of 1, releases up to 4,096 tokens instead of 3,072, and the checkpoint w
 
 - Training: 186 optimizer steps (62 per pass, 16 releases per step, so nearly all 984 training releases against
   799 on the T4), 87 min on the A100.
-- Validation loss: 0.0055 for the kept checkpoint, on the whole validation split. That split includes the longer
+- Validation loss: 0.0055 for the kept checkpoint, the one with the lowest validation loss, saved before the
+  last steps (the last evaluation, near the end of the third pass, was 0.0058), on the whole validation split. That split includes the longer
   releases, so it isn't directly comparable with the T4's 0.0058.
 - Test, all 4 fields right: 94% (T4 run: 89%).
 - Year-to-date errors: 6 (T4 run: 22).
 - Speed with `transformers` in 4-bit on the A100, one release at a time: 4.1 s p50, 4.9 s p95.
+- Served with vLLM on the A100 (FP8 weights plus the LoRA adapter, [scripts/serve_vllm.sh](scripts/serve_vllm.sh)),
+  50 fixed test releases: 94% fully right and 100% valid JSON; period end 100%, revenue 100%, net income 94%,
+  diluted EPS 96%. The 3 misses: 2 year-to-date, 2 year-ago quarter, 1 other (fields, across those releases).
+  The same score as `transformers` in 4-bit, so FP8 serving costs no accuracy on this sample (±7 points at n=50).
 - Serving speed with vLLM on the A100, p50 / p95 per release: _pending_ (from `results/latency_vllm_a100.json`,
   written by `python scripts/rutgers.py submit serve-eval`).
 
