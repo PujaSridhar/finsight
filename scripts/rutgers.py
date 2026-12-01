@@ -301,7 +301,7 @@ def cmd_fetch(c: Cluster, args) -> None:
     c.rsync(f"{c.target}:{c.repo}/{run}/", f"{local}/", extra)
     # Results the jobs write; any that a job didn't produce are skipped.
     for rel in ("results/compare_a100/", "results/loss_curve_earnings_a100.png", "results/ci_baseline_a100.json",
-                "results/ci_sample_a100.jsonl", "slurm-logs/"):
+                "results/ci_sample_a100.jsonl", "results/latency_vllm_a100.json", "slurm-logs/"):
         dst = REPO / rel
         (dst if rel.endswith("/") else dst.parent).mkdir(parents=True, exist_ok=True)
         c.rsync(f"{c.target}:{c.repo}/{rel}", f"{dst}/" if rel.endswith("/") else str(dst), check=False)

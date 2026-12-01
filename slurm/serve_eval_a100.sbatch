@@ -23,7 +23,9 @@ for _ in $(seq 120); do
 done
 curl -sf "http://localhost:$PORT/health" > /dev/null || { echo "vLLM did not start in 20 minutes"; exit 1; }
 
-# 50 fixed test releases through the served model; prints accuracy and valid-JSON rate.
+# 50 fixed test releases through the served model; prints accuracy, valid-JSON rate and per-request latency
+# (p50/p95, one request at a time), and writes the latency to results/latency_vllm_a100.json for the README.
 python -m finsight.ci_eval --endpoint "http://localhost:$PORT" --served-model finsight \
-  --baseline results/ci_baseline_a100.json --sample results/ci_sample_a100.jsonl --write-baseline
+  --baseline results/ci_baseline_a100.json --sample results/ci_sample_a100.jsonl --write-baseline \
+  --latency-out results/latency_vllm_a100.json
 echo "done: eval gate run against $ADAPTER"

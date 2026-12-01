@@ -14,6 +14,7 @@ import argparse
 import json
 import os
 import sys
+import time
 from pathlib import Path
 
 from . import tasks
@@ -57,19 +58,34 @@ def gate_sample(task, data_dir: Path, n: int) -> list[dict]:
     return [r for name in task.test_sets for r in read_jsonl(data_dir / task.test_sets[name])[:n]]
 
 
-def smoke_eval(task, complete, examples: list[dict]) -> dict:
-    """complete(messages) -> response text. Returns metrics and per-input correctness."""
-    scores, per_input = [], {}
+def percentile(values: list[float], q: float) -> float | None:
+    """Nearest-rank percentile; None for an empty list."""
+    if not values:
+        return None
+    v = sorted(values)
+    return v[min(len(v) - 1, max(0, round(q / 100 * len(v) + 0.5) - 1))]
+
+
+def smoke_eval(task, complete, examples: list[dict], clock=time.perf_counter) -> dict:
+    """complete(messages) -> response text. Returns metrics, per-input correctness and request latency.
+
+    Requests go one at a time, so the latency is what a single caller waits per release; failed requests are
+    left out of it."""
+    scores, per_input, seconds = [], {}, []
     for ex in examples:
+        start = clock()
         try:
             resp = complete(task.messages(ex))
+            seconds.append(clock() - start)
         except Exception as e:  # count an endpoint failure as a wrong answer, and say why
             print(f"  {ex['id']}: endpoint error {type(e).__name__}")
             resp = ""
         s = task.score(resp, ex)
         scores.append(s)
         per_input[ex["id"]] = s["correct"]
-    return {"metrics": task.aggregate(scores), "per_input": per_input}
+    latency = {"n": len(seconds), "p50_s": percentile(seconds, 50), "p95_s": percentile(seconds, 95),
+               "mean_s": sum(seconds) / len(seconds) if seconds else None}
+    return {"metrics": task.aggregate(scores), "per_input": per_input, "latency": latency}
 
 
 def check(result: dict, baseline: dict | None, gate: dict) -> list[str]:
@@ -104,6 +120,8 @@ def main() -> None:
     ap.add_argument("--sample", default="results/ci_sample.jsonl",
                     help="the fixed releases the gate uses; written with the baseline, then committed")
     ap.add_argument("--write-baseline", action="store_true")
+    ap.add_argument("--latency-out", default=None,
+                    help="also write accuracy and one-at-a-time request latency here as JSON (for the README)")
     args = ap.parse_args()
     if not (args.rescore or args.endpoint):
         ap.error("give --rescore and/or --endpoint")
@@ -127,6 +145,15 @@ def main() -> None:
             sys.exit(f"no test data in {args.data_dir}; build it with python -m finsight.earnings")
         print(f"smoke eval: {len(examples)} releases against {args.endpoint} ({args.served_model})")
         result = smoke_eval(task, lambda msgs: backend.complete(msgs)["response"], examples)
+        lat = result["latency"]
+        if lat["n"]:
+            print(f"latency, one request at a time: p50 {lat['p50_s']:.2f} s, p95 {lat['p95_s']:.2f} s (n={lat['n']})")
+        if args.latency_out:
+            out = Path(args.latency_out)
+            out.parent.mkdir(parents=True, exist_ok=True)
+            out.write_text(json.dumps({"endpoint_model": args.served_model, "accuracy": result["metrics"]["accuracy"],
+                                       "n_releases": len(examples), **lat}, indent=2))
+            print(f"wrote {out}")
         baseline_path = Path(args.baseline)
         if args.write_baseline:
             baseline_path.parent.mkdir(parents=True, exist_ok=True)

@@ -97,7 +97,16 @@ def test_gate_counts_endpoint_errors_as_wrong():
     def boom(messages):
         raise ConnectionError
 
-    assert ci_eval.smoke_eval(TASK, boom, EXAMPLES[:2])["metrics"]["accuracy"] == 0
+    result = ci_eval.smoke_eval(TASK, boom, EXAMPLES[:2])
+    assert result["metrics"]["accuracy"] == 0
+    assert result["latency"] == {"n": 0, "p50_s": None, "p95_s": None, "mean_s": None}  # failures aren't timed
+
+
+def test_gate_times_each_request():
+    ticks = iter([0.0, 1.0, 10.0, 12.0, 20.0, 23.0, 30.0, 34.0])  # requests take 1, 2, 3 and 4 seconds
+    result = ci_eval.smoke_eval(TASK, lambda m: target_json(LABEL), EXAMPLES[:4], clock=lambda: next(ticks))
+    assert result["latency"] == {"n": 4, "p50_s": 2.0, "p95_s": 4.0, "mean_s": 2.5}
+    assert ci_eval.percentile([5.0], 95) == 5.0 and ci_eval.percentile([], 50) is None
 
 
 @pytest.mark.parametrize("saved_acc, expect_fail", [(0.5, False), (0.9, True)])

@@ -1,4 +1,4 @@
-# FinSight: earnings releases to structured data in about a second, with a fine-tuned 7B model
+# FinSight: earnings releases to structured data with a fine-tuned 7B model
 
 When a company reports a quarter, its press release hits SEC EDGAR and every desk that trades on earnings races
 to pull out the same few numbers. FinSight fine-tunes Mistral-7B-Instruct with QLoRA on a free T4 to read a
@@ -7,6 +7,10 @@ release and return them as JSON:
 ```json
 {"period_end": "2024-09-28", "revenue": 94930000000, "net_income": 14736000000, "eps_diluted": 0.97}
 ```
+
+> **Speed:** about 4 s per release (p50) on an A100 with 4-bit `transformers`, one request at a time
+> (about 30 s on a free T4). Serving with vLLM on the A100 is the next measurement; this line will carry that
+> number once it's run.
 
 The question this project answers with measurements, not claims: **is a fine-tuned small model worth it compared
 with prompting a base model, adding retrieval, or calling a large hosted model**, on accuracy, cost per release
@@ -26,24 +30,76 @@ same figures in machine-readable XBRL, which the SEC publishes.
 
 ## Results
 
-> **TODO (fill in after notebooks 1–3):** paste `results/compare/COMPARISON.md` here and add
-> `results/loss_curve_earnings.png`. The cells below are placeholders, not measurements.
+Held-out earnings releases from companies never seen in training, the same instruction for every system,
+100 test releases. Revenue and net income count as right within 0.5%, EPS within half a cent, period end exactly.
 
-Held-out releases from companies never seen in training, same instruction for every system.
+| System | All 4 fields right | Revenue | Net income | Diluted EPS | Period | p50 latency | p95 latency |
+|---|---|---|---|---|---|---|---|
+| Base Mistral-7B-Instruct | 12% | 18% | 13% | 88% | 90% | 29.0 s | 33.2 s |
+| **FinSight (QLoRA, T4 run)** | **89%** | **93%** | **90%** | **91%** | **100%** | 30.1 s | 34.1 s |
+| **FinSight (QLoRA, A100 run)** | **94%** | **100%** | **94%** | **97%** | **100%** | 4.1 s\* | 4.9 s\* |
+| Base + 2 retrieved examples (RAG) | _not yet run_ | | | | | | |
+| Large hosted model (Claude) | _not yet run_ | | | | | | |
 
-| System | All 4 fields right | Revenue | Net income | Diluted EPS | Period | Cost per 1K releases | p50 latency | p95 latency |
-|---|---|---|---|---|---|---|---|---|
-| Base Mistral-7B-Instruct | _TBD_ | _TBD_ | _TBD_ | _TBD_ | _TBD_ | _TBD_ | _TBD_ | _TBD_ |
-| Base + 2 retrieved examples (RAG) | _TBD_ | _TBD_ | _TBD_ | _TBD_ | _TBD_ | _TBD_ | _TBD_ | _TBD_ |
-| **FinSight (QLoRA)** | _TBD_ | _TBD_ | _TBD_ | _TBD_ | _TBD_ | _TBD_ | _TBD_ | _TBD_ |
-| Large hosted model (Claude) | _TBD_ | _TBD_ | _TBD_ | _TBD_ | _TBD_ | _TBD_ | _TBD_ | _TBD_ |
+Fine-tuning took the share of releases with every field right from 12% to 89% on a free T4, and the longer A100
+run took it to 94%. With 100 test releases, each figure carries roughly ±5 points of sampling error, so the jump
+from the base model is far larger than the noise; the step from 89% to 94% is within it.
 
-Revenue and net income count as right within 0.5%, EPS within half a cent, period end exactly. Local latency is
-one request at a time on the GPU named in the table; local cost is that GPU's hourly price times GPU seconds.
-The comparison also counts *why* each wrong field is wrong: the year-ago quarter, year-to-date, off by 1,000x,
-sign, a likely non-GAAP figure, or missing.
+\* The A100 latencies are on a different GPU from the T4 rows, so compare them with each other, not across rows.
 
-<!-- ![Training and validation loss](results/loss_curve_earnings.png) -->
+**Why the wrong answers are wrong.** The comparison labels every wrong field by the trap it fell into:
+
+| | Wrong fields (of 400) | Main cause |
+|---|---|---|
+| Base | 191 | Units: 138 answers had the right figure at the wrong scale (for example millions read as dollars); then 30 other, 12 wrong sign, 10 wrong period, 1 likely non-GAAP |
+| FinSight (T4 run) | 26 | Year-to-date: 22 answers took the year-to-date total instead of the quarter; then 2 year-ago quarter, 1 units, 1 other |
+| FinSight (A100 run) | 9 | Year-to-date: 6; then 2 year-ago quarter, 1 other |
+
+The base model mostly knows *which* number to read but not its scale. The fine-tuned model has learned the scale
+and the format, and its remaining mistake is a specific one: picking the year-to-date column in releases that print
+both. Three passes over the data on the A100 cut those from 22 to 6, and they remain the target for the next round
+of training data.
+
+**How it was run.** The base and T4 rows ran on a Kaggle T4 with the model loaded in 4-bit through Hugging Face
+`transformers`, one release at a time, about 2,750 tokens in and 65 out per release. The latencies above are that
+setup, not the vLLM server in [docs/PRODUCTION.md](docs/PRODUCTION.md). The A100 row ran the same way, with the same
+4-bit `transformers` setup, on one A100 on the Rutgers CS Slurm cluster at the end of its training job. Cost per 1K releases is left out because
+no GPU price was set for the run.
+
+**T4 training run.** One pass over the 799 training releases that fit in 3,072 tokens (50 optimizer steps,
+2 h 26 min on a T4); 185 longer releases were left out. Final validation loss 0.0058 on 68 validation releases.
+
+### A100 run
+
+Config: [`configs/earnings_a100.yaml`](configs/earnings_a100.yaml), on one A100 on the Rutgers CS Slurm cluster
+([docs/RUTGERS.md](docs/RUTGERS.md)). Same data, prompt and LoRA shape as the T4 run; what changed is 3 passes
+instead of 1, releases up to 4,096 tokens instead of 3,072, and the checkpoint with the lowest validation loss kept.
+
+- Training: 186 optimizer steps (62 per pass, 16 releases per step, so nearly all 984 training releases against
+  799 on the T4), 87 min on the A100.
+- Validation loss: 0.0055 for the kept checkpoint, the one with the lowest validation loss, saved before the
+  last steps (the last evaluation, near the end of the third pass, was 0.0058), on the whole validation split. That split includes the longer
+  releases, so it isn't directly comparable with the T4's 0.0058.
+- Test, all 4 fields right: 94% (T4 run: 89%).
+- Year-to-date errors: 6 (T4 run: 22).
+- Speed with `transformers` in 4-bit on the A100, one release at a time: 4.1 s p50, 4.9 s p95.
+- Served with vLLM on the A100 (FP8 weights plus the LoRA adapter, [scripts/serve_vllm.sh](scripts/serve_vllm.sh)),
+  50 fixed test releases: 94% fully right and 100% valid JSON; period end 100%, revenue 100%, net income 94%,
+  diluted EPS 96%. The 3 releases it missed had 5 wrong fields between them: 2 year-to-date, 2 year-ago quarter, 1 other.
+  The same score as `transformers` in 4-bit, so FP8 serving costs no accuracy on this sample (±7 points at n=50).
+- Serving speed with vLLM on the A100, p50 / p95 per release: _pending_ (from `results/latency_vllm_a100.json`,
+  written by `python scripts/rutgers.py submit serve-eval`).
+
+<!-- Loss curve: add ![Training and validation loss, A100 run](results/loss_curve_earnings_a100.png) after
+`python scripts/rutgers.py fetch` brings the image back. -->
+
+### Still to run
+
+- **RAG baseline.** Base Mistral with two retrieved examples ran out of GPU memory on the 16 GB T4.
+  It needs the A100, or one retrieved example on the T4.
+- **Hosted model.** Optional; needs an `ANTHROPIC_API_KEY`.
+
+![Training and validation loss, T4 run](results/loss_curve_earnings.png)
 
 ## Live: answering releases as they are filed
 

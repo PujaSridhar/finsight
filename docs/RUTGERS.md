@@ -24,7 +24,8 @@ directly comparable with the T4's 0.0058; the 100-release test run at the end of
   `serve-env` (vLLM venv), `check`.
 - `slurm/train_a100.sbatch`: training on one GPU, then the fine-tuned model on the 100 test releases
   (`results/compare_a100/`). Resubmitting resumes from the latest checkpoint.
-- `slurm/serve_eval_a100.sbatch`: optional. Serves the adapter with vLLM and runs the eval gate on 50 releases.
+- `slurm/serve_eval_a100.sbatch`: serves the adapter with vLLM, runs the eval gate on 50 releases and records the
+  time per release.
 - `scripts/rutgers.py`: does all of the above from your laptop over one SSH login.
 
 Jobs run with `HF_HUB_OFFLINE=1` from the cache that `download` fills on the login node. They work the same whether
@@ -81,7 +82,9 @@ If no A100 is free, an RTX A6000 (48 GB) runs the same config: `--gpu a6000:1`. 
 `python scripts/rutgers.py cancel JOBID`. If the SSH connection expires, run step 2 again; nothing on the
 cluster is lost.
 
-Optional, after training: serve the new adapter with vLLM and run the eval gate.
+After training, serve the new adapter with vLLM and run the eval gate. This is also what measures serving speed:
+it times 50 test releases one at a time and writes `results/latency_vllm_a100.json` (p50 and p95 seconds per
+release), which `fetch` brings back for the README's speed line.
 
 ```bash
 python scripts/rutgers.py setup serve-env
