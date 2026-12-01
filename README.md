@@ -85,7 +85,7 @@ instead of 1, releases up to 4,096 tokens instead of 3,072, and the checkpoint w
 - Speed with `transformers` in 4-bit on the A100, one release at a time: 4.1 s p50, 4.9 s p95.
 - Served with vLLM on the A100 (FP8 weights plus the LoRA adapter, [scripts/serve_vllm.sh](scripts/serve_vllm.sh)),
   50 fixed test releases: 94% fully right and 100% valid JSON; period end 100%, revenue 100%, net income 94%,
-  diluted EPS 96%. The 3 misses: 2 year-to-date, 2 year-ago quarter, 1 other (fields, across those releases).
+  diluted EPS 96%. The 3 releases it missed had 5 wrong fields between them: 2 year-to-date, 2 year-ago quarter, 1 other.
   The same score as `transformers` in 4-bit, so FP8 serving costs no accuracy on this sample (±7 points at n=50).
 - Serving speed with vLLM on the A100, p50 / p95 per release: _pending_ (from `results/latency_vllm_a100.json`,
   written by `python scripts/rutgers.py submit serve-eval`).
