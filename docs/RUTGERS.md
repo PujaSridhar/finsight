@@ -65,7 +65,8 @@ python scripts/rutgers.py download
 python scripts/rutgers.py check
 python scripts/rutgers.py gpus
 
-# 7. submit the training job (the GPU name is whatever `gpus` lists for the A100, usually a100)
+# 7. submit the training job (the GPU name is whatever `gpus` lists for the A100: a100, on rlab2, which has 4)
+#    It prints the job number, e.g. 123456; use that number below in place of JOBID.
 python scripts/rutgers.py submit train --gpu a100:1
 
 # 8. follow it
@@ -128,9 +129,16 @@ Run step 2 (`connect`) yourself first, in your own terminal, so the password and
 ## If something goes wrong
 
 - **`sbatch: error: Invalid generic resource`**: the GPU name differs. Use a name from `python scripts/rutgers.py gpus`.
-- **A job fails right away with a CUDA error**: the venv's torch doesn't match the GPU nodes' driver (the CS docs
-  ask for PyTorch built for CUDA 12.6 or newer). See what the driver supports with `srun -G 1 nvidia-smi` on the
-  login node, install the matching torch build into `$FINSIGHT_ROOT/venv-train`, and submit again.
+- **`Job rejected: Please do not specify the number of CPUs`**: the cluster sets CPUs itself. The job scripts no
+  longer ask for any; pull the latest code, `push`, and submit again.
+- **`submit` says sbatch did not submit the job**: sbatch's own error is printed just above; nothing was queued.
+- **The job stops at once with "can't use this GPU's driver"**: the venv's torch was built for a newer CUDA than
+  the GPU driver (for example a CUDA 13 build on a CUDA 12.9 driver). Run `python scripts/rutgers.py setup env`
+  again: it reads the driver's CUDA version and installs the matching torch build from PyTorch's index (12.8 for a
+  12.9 driver), then submit again. To force a build: `TORCH_INDEX=https://download.pytorch.org/whl/cu126` before
+  `bash slurm/setup.sh env` on the login node.
+- **vLLM (serve-eval) fails to start with a CUDA or driver error**: the same mismatch in the vLLM venv; vLLM's
+  install notes list builds for older CUDA versions.
 - **`OSError: ... offline mode`**: the model was not cached. Run `download` again, then `check`.
 - **Out of disk**: run `quota -vs` on the cluster. Set `FINSIGHT_ROOT` to `/freespace/local/$USER/finsight` or
   `/filer/tmp1/$USER/finsight` (no quota, not backed up). Then repeat `push`, `setup env` and `download`.

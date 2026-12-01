@@ -6,7 +6,6 @@
 # latest checkpoint, which covers the cluster's one-week limit or a pre-empted job.
 #SBATCH --job-name=finsight-train
 #SBATCH --output=slurm-logs/%x-%j.out
-#SBATCH --cpus-per-task=8
 #SBATCH --mem=48g
 set -euo pipefail
 source slurm/env.sh
@@ -19,7 +18,16 @@ RUN_EVAL="${RUN_EVAL:-1}"
 out_dir="$(python -c "import yaml,sys; print(yaml.safe_load(open(sys.argv[1]))['output_dir'])" "$CONFIG")"
 
 echo "job $SLURM_JOB_ID on $(hostname), config $CONFIG"
-nvidia-smi --query-gpu=name,memory.total --format=csv
+nvidia-smi --query-gpu=name,memory.total,driver_version --format=csv
+# Stop now, with the fix, if this torch build can't use the node's driver (a CUDA build newer than the driver).
+python - <<'PY'
+import sys, torch
+if not torch.cuda.is_available():
+    sys.exit(f"torch {torch.__version__} (CUDA {torch.version.cuda}) can't use this GPU's driver. "
+             "On the login node run: bash slurm/setup.sh env   (it installs the torch build that matches the driver), "
+             "then submit again.")
+print("torch", torch.__version__, "CUDA", torch.version.cuda, "on", torch.cuda.get_device_name(0))
+PY
 
 resume=""
 if compgen -G "$out_dir/checkpoint-*" > /dev/null; then resume="--resume"; echo "resuming from $out_dir"; fi
