@@ -30,8 +30,8 @@ reach); it is tested on recorded feed, index and XBRL fixtures, so the first liv
 ## Running it
 
 There are two parts with very different costs. The **watcher** (polling EDGAR, logging, scoring, the page) needs
-no GPU and runs anywhere. The **model** needs a GPU, but only for seconds per release (about 30 s on a T4 with 4-bit `transformers`;
-vLLM serving is not measured yet), and only a few
+no GPU and runs anywhere. The **model** needs a GPU, but only for seconds per release (about 1 s served with vLLM on an A100, about 30 s on
+a T4 with 4-bit `transformers`), and only a few
 thousand releases arrive per quarter, bunched into weekday mornings and evenings.
 
 ### Option A: a Colab session on busy days (free)

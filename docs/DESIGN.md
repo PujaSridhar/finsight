@@ -109,7 +109,7 @@ a figure elsewhere (say, in a segment table) is dropped at build time and could 
 
 **JSON out, no reasoning steps.** The QA warm-up task trains step-by-step answers; this task does not. The output
 is ~65 tokens, which keeps generation short. (Measured on a T4 with 4-bit `transformers`, one release at a time,
-an answer took about 30 s at the median; vLLM serving on the A100 is the next measurement.) Accuracy
+an answer took about 30 s at the median; served with vLLM on an A100 it took 1.0 s at the median and 1.05 s at p95.) Accuracy
 comes from the fine-tuning instead of from long generations.
 
 **Same prompt for every system.** Base, RAG, fine-tuned and hosted models all get the same instruction, so the
