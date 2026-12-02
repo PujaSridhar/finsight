@@ -137,6 +137,9 @@ Run step 2 (`connect`) yourself first, in your own terminal, so the password and
 
 ## If something goes wrong
 
+- **`SSH failed` right after `connect` said "Connected", or `ControlSocket ... already exists`**: a connection
+  file was left from an earlier session. `connect` now removes it and checks that the shared connection is up; if
+  it still fails, run `disconnect`, then `rm -f ~/.ssh/cm-finsight-*`, then `connect`.
 - **`sbatch: error: Invalid generic resource`**: the GPU name differs. Use a name from `python scripts/rutgers.py gpus`.
 - **`Job rejected: Please do not specify the number of CPUs`**: the cluster sets CPUs itself. The job scripts no
   longer ask for any; pull the latest code, `push`, and submit again.

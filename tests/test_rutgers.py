@@ -192,3 +192,52 @@ def test_compare_job_writes_next_to_the_finetuned_run():
     assert "--out-dir results/compare_a100" in text
     assert "--cpus-per-task" not in text
     assert "--report" in text
+
+
+def fake_connect(helper, monkeypatch, tmp_path, checks):
+    """ssh -O check answers from `checks` in order; ssh -G names a socket under tmp_path; the login succeeds."""
+    monkeypatch.setattr(helper, "CONTROL_PATH", str(tmp_path / "cm-finsight-%C"))
+    monkeypatch.setattr(helper.sys.stdin, "isatty", lambda: True)
+    sock = tmp_path / "cm-finsight-abc123"
+    calls = []
+
+    def run(argv, input=None, text=True, check=True, stdout=None, stderr=None):
+        calls.append(argv)
+        rc, out = 0, ""
+        if "-O" in argv:
+            rc = checks.pop(0)
+        elif "-G" in argv:
+            out = f"user abc123\ncontrolpath {sock}\n"
+        return subprocess.CompletedProcess(argv, rc, stdout=out, stderr="")
+
+    monkeypatch.setattr(helper.subprocess, "run", run)
+    return sock, calls
+
+
+def test_connect_removes_a_stale_socket_and_checks_the_master(monkeypatch, tmp_path, capsys):
+    helper = load_helper()
+    sock, calls = fake_connect(helper, monkeypatch, tmp_path, checks=[255, 0])  # dead before, alive after
+    sock.write_text("")  # left over from an earlier session
+    helper.main(["--user", "abc123", "connect"])
+    out = capsys.readouterr().out
+    assert not sock.exists()
+    assert "Removed a stale connection file" in out
+    assert "Connected to abc123@ilab1.cs.rutgers.edu" in out
+    assert any("ControlMaster=yes" in a for a in calls[-2])  # the login itself, before the final check
+
+
+def test_connect_fails_loudly_when_no_master_starts(monkeypatch, tmp_path, capsys):
+    helper = load_helper()
+    fake_connect(helper, monkeypatch, tmp_path, checks=[255, 255])
+    with pytest.raises(SystemExit) as e:
+        helper.main(["--user", "abc123", "connect"])
+    assert "shared connection did not start" in str(e.value)
+    assert "Connected to" not in capsys.readouterr().out
+
+
+def test_connect_reuses_a_live_master(monkeypatch, tmp_path, capsys):
+    helper = load_helper()
+    _, calls = fake_connect(helper, monkeypatch, tmp_path, checks=[0])
+    helper.main(["--user", "abc123", "connect"])
+    assert "Already connected" in capsys.readouterr().out
+    assert not any("ControlMaster=yes" in a for argv in calls for a in argv)  # no second password prompt

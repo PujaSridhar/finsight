@@ -148,18 +148,63 @@ def _rsync_has_info() -> bool:
     return "version 3" in first
 
 
+# -- the shared connection ------------------------------------------------------------------------------
+def master_alive(c: Cluster) -> bool:
+    """True when `connect` left a working master connection that other commands can reuse."""
+    out = c._run(["ssh", "-o", f"ControlPath={CONTROL_PATH}", "-O", "check", c.target],
+                 capture=True, capture_stderr=True, check=False)
+    return out.returncode == 0
+
+
+def control_sockets(c: Cluster) -> list[Path]:
+    """The socket file(s) CONTROL_PATH names for this target.
+
+    `ssh -G` prints the path with %C expanded; an older ssh may leave the token in, and then every
+    cm-finsight-* socket is a candidate (only this helper makes them)."""
+    out = c._run(["ssh", "-G", "-o", f"ControlPath={CONTROL_PATH}", c.target],
+                 capture=True, capture_stderr=True, check=False)
+    for line in (out.stdout or "").splitlines():
+        key, _, value = line.partition(" ")
+        if key.lower() == "controlpath" and value and "%" not in value:
+            return [Path(os.path.expanduser(value.strip()))]
+    return sorted(Path(CONTROL_PATH).parent.glob("cm-finsight-*"))
+
+
+def clear_stale_socket(c: Cluster) -> list[Path]:
+    """Remove socket files left by a connection that has ended (a reboot, a sleep, an expired session).
+
+    ssh will not start a new master over an existing socket file: it prints "ControlSocket ... already exists,
+    disabling multiplexing", logs in without sharing the connection, and every later command fails."""
+    removed = []
+    for sock in control_sockets(c):
+        if sock.name.startswith("cm-finsight-") and sock.exists():
+            sock.unlink()
+            removed.append(sock)
+    return removed
+
+
 # -- commands ---------------------------------------------------------------------------------------------
 def cmd_connect(c: Cluster, args) -> None:
     if not sys.stdin.isatty() and not c.dry_run:
         sys.exit("Run `python scripts/rutgers.py connect` yourself in a terminal: it asks for your password "
                  "and Duo approval, which only you should answer.")
     Path(CONTROL_PATH).parent.mkdir(mode=0o700, exist_ok=True)
+    if not c.dry_run:
+        if master_alive(c):
+            print(f"Already connected to {c.target}; other commands run without a password.")
+            return
+        for sock in clear_stale_socket(c):
+            print(f"Removed a stale connection file from an earlier session: {sock}")
     argv = [*c.ssh_cmd(interactive=True), "-o", "ControlMaster=yes", "-o", f"ControlPersist={args.hours}h",
             "-fN", c.target]
     c._run(argv)
-    if not c.dry_run:
-        print(f"Connected to {c.target}; the connection stays open for {args.hours} hours. "
-              "Other commands now run without a password.")
+    if c.dry_run:
+        return
+    if not master_alive(c):
+        sys.exit("Logged in, but the shared connection did not start, so other commands would fail.\n"
+                 "Run `python scripts/rutgers.py disconnect`, then `rm -f ~/.ssh/cm-finsight-*`, then connect again.")
+    print(f"Connected to {c.target}; the connection stays open for {args.hours} hours. "
+          "Other commands now run without a password.")
 
 
 def cmd_check(c: Cluster, args) -> None:
