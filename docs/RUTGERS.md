@@ -171,6 +171,9 @@ Run step 2 (`connect`) yourself first, in your own terminal, so the password and
 - **`SSH failed` right after `connect` said "Connected", or `ControlSocket ... already exists`**: a connection
   file was left from an earlier session. `connect` now removes it and checks that the shared connection is up; if
   it still fails, run `disconnect`, then `rm -f ~/.ssh/cm-finsight-*`, then `connect`.
+- **`connect` says "Already connected" but the next command says `SSH failed`**: the laptop slept or changed
+  network and the old connection stopped working without closing. `connect` now tests it with a real command and
+  replaces it; with older code, run `disconnect`, then `rm -f ~/.ssh/cm-finsight-*`, then `connect`.
 - **`wait` says "Lost the connection to the cluster"**: the job is unaffected and keeps its place in the queue.
   You don't need `wait` running; `connect` and `status JOBID` whenever you like, and `fetch` once it says COMPLETED.
 - **A job sits in PENDING with `(AssocGrpNodeLimit)`**: your Slurm group already has all the nodes it may use at

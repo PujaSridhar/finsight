@@ -201,7 +201,7 @@ def fake_connect(helper, monkeypatch, tmp_path, checks):
     sock = tmp_path / "cm-finsight-abc123"
     calls = []
 
-    def run(argv, input=None, text=True, check=True, stdout=None, stderr=None):
+    def run(argv, input=None, text=True, check=True, stdout=None, stderr=None, timeout=None):
         calls.append(argv)
         rc, out = 0, ""
         if "-O" in argv:
@@ -223,7 +223,8 @@ def test_connect_removes_a_stale_socket_and_checks_the_master(monkeypatch, tmp_p
     assert not sock.exists()
     assert "Removed a stale connection file" in out
     assert "Connected to abc123@ilab1.cs.rutgers.edu" in out
-    assert any("ControlMaster=yes" in a for a in calls[-2])  # the login itself, before the final check
+    assert any("ControlMaster=yes" in a for a in calls[-3])  # the login itself, before the final check and probe
+    assert calls[-1][-1] == "true"  # the probe runs a no-op on the cluster through the new master
 
 
 def test_connect_fails_loudly_when_no_master_starts(monkeypatch, tmp_path, capsys):
@@ -245,7 +246,7 @@ def test_connect_reuses_a_live_master(monkeypatch, tmp_path, capsys):
 
 def fake_flaky_ssh(helper, monkeypatch, replies, master_up=True):
     """Remote calls answer from `replies` as (exit code, stdout); ssh -O check reports the master as up or down."""
-    def run(argv, input=None, text=True, check=True, stdout=None, stderr=None):
+    def run(argv, input=None, text=True, check=True, stdout=None, stderr=None, timeout=None):
         if "-O" in argv:
             return subprocess.CompletedProcess(argv, 0 if master_up else 255, stdout="", stderr="")
         rc, out = replies.pop(0)
@@ -377,3 +378,41 @@ def test_tunnel_explains_a_job_that_is_not_running(monkeypatch):
     with pytest.raises(SystemExit) as e:
         helper.main(["tunnel", "1550001"])
     assert "PENDING" in str(e.value)
+
+
+def test_connect_replaces_a_master_that_lost_the_cluster(monkeypatch, tmp_path, capsys):
+    """-O check passes (the local process runs) but commands fail: close it and log in again."""
+    helper = load_helper()
+    monkeypatch.setattr(helper, "CONTROL_PATH", str(tmp_path / "cm-finsight-%C"))
+    monkeypatch.setattr(helper.sys.stdin, "isatty", lambda: True)
+    probes, calls = [255, 0], []
+
+    def run(argv, input=None, text=True, check=True, stdout=None, stderr=None, timeout=None):
+        calls.append(argv)
+        if "-G" in argv:
+            return subprocess.CompletedProcess(argv, 0, stdout=f"controlpath {tmp_path}/cm-finsight-x\n", stderr="")
+        if argv[-1] == "true":
+            return subprocess.CompletedProcess(argv, probes.pop(0), stdout="", stderr="")
+        return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(helper.subprocess, "run", run)
+    helper.main(["--user", "abc123", "connect"])
+    out = capsys.readouterr().out
+    assert "Closed an earlier connection that had stopped working" in out
+    assert "Connected to abc123@ilab1.cs.rutgers.edu" in out
+    assert any("exit" in argv for argv in calls)
+    login = next(argv for argv in calls if "ControlMaster=yes" in argv)
+    assert "ServerAliveInterval=30" in login
+
+
+def test_a_hung_probe_counts_as_no_connection(monkeypatch):
+    helper = load_helper()
+
+    def run(argv, **kw):
+        if argv[-1] == "true":
+            raise subprocess.TimeoutExpired(argv, kw.get("timeout"))
+        return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(helper.subprocess, "run", run)
+    c = helper.Cluster("ilab1.cs.rutgers.edu", "abc123", None)
+    assert helper.master_alive(c) and not helper.master_alive(c, probe=True)

@@ -80,14 +80,18 @@ class Cluster:
         return ["ssh", *opts]
 
     def _run(self, argv: list[str], *, stdin: str | None = None, capture: bool = False,
-             check: bool = True, show: str | None = None, capture_stderr: bool = False) -> subprocess.CompletedProcess:
+             check: bool = True, show: str | None = None, capture_stderr: bool = False,
+             timeout: float | None = None) -> subprocess.CompletedProcess:
         if self.dry_run:
             print("+", show or " ".join(shlex.quote(a) for a in argv))
             return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+        kw = {"timeout": timeout} if timeout else {}
         try:
             return subprocess.run(argv, input=stdin, text=True, check=check,
                                   stdout=subprocess.PIPE if capture else None,
-                                  stderr=subprocess.PIPE if capture_stderr else None)
+                                  stderr=subprocess.PIPE if capture_stderr else None, **kw)
+        except subprocess.TimeoutExpired:
+            return subprocess.CompletedProcess(argv, 255, stdout="", stderr="timed out")
         except subprocess.CalledProcessError as e:
             if e.returncode == 255 and argv[0] == "ssh":
                 sys.exit("SSH failed. If the connection expired, run `python scripts/rutgers.py connect` again "
@@ -154,10 +158,22 @@ def _rsync_has_info() -> bool:
 
 
 # -- the shared connection ------------------------------------------------------------------------------
-def master_alive(c: Cluster) -> bool:
-    """True when `connect` left a working master connection that other commands can reuse."""
+def master_alive(c: Cluster, probe: bool = False) -> bool:
+    """True when `connect` left a master connection that other commands can reuse.
+
+    `ssh -O check` only asks whether the local master process is running. After the laptop sleeps or changes
+    network, that process can outlive its link to the cluster: the check passes and every command fails.
+    probe=True also runs a no-op on the cluster through it, with a time limit, to catch that."""
     out = c._run(["ssh", "-o", f"ControlPath={CONTROL_PATH}", "-O", "check", c.target],
                  capture=True, capture_stderr=True, check=False)
+    if out.returncode != 0 or not probe:
+        return out.returncode == 0
+    return master_alive_probe(c)
+
+
+def master_alive_probe(c: Cluster) -> bool:
+    """Run a no-op on the cluster through the master, with a time limit."""
+    out = c._run([*c.ssh_cmd(), c.target, "true"], capture=True, capture_stderr=True, check=False, timeout=30)
     return out.returncode == 0
 
 
@@ -195,17 +211,24 @@ def cmd_connect(c: Cluster, args) -> None:
                  "and Duo approval, which only you should answer.")
     Path(CONTROL_PATH).parent.mkdir(mode=0o700, exist_ok=True)
     if not c.dry_run:
-        if master_alive(c):
+        running = master_alive(c)
+        if running and master_alive_probe(c):
             print(f"Already connected to {c.target}; other commands run without a password.")
             return
+        if running:
+            # Running but cut off from the cluster (the laptop slept or changed network): close it first.
+            c._run(["ssh", "-o", f"ControlPath={CONTROL_PATH}", "-O", "exit", c.target],
+                   capture=True, capture_stderr=True, check=False)
+            print("Closed an earlier connection that had stopped working.")
         for sock in clear_stale_socket(c):
             print(f"Removed a stale connection file from an earlier session: {sock}")
+    # ServerAlive: if the link to the cluster dies, the master exits within about two minutes instead of lingering.
     argv = [*c.ssh_cmd(interactive=True), "-o", "ControlMaster=yes", "-o", f"ControlPersist={args.hours}h",
-            "-fN", c.target]
+            "-o", "ServerAliveInterval=30", "-o", "ServerAliveCountMax=4", "-fN", c.target]
     c._run(argv)
     if c.dry_run:
         return
-    if not master_alive(c):
+    if not master_alive(c, probe=True):
         sys.exit("Logged in, but the shared connection did not start, so other commands would fail.\n"
                  "Run `python scripts/rutgers.py disconnect`, then `rm -f ~/.ssh/cm-finsight-*`, then connect again.")
     print(f"Connected to {c.target}; the connection stays open for {args.hours} hours. "
