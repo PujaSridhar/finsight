@@ -51,6 +51,8 @@ def main() -> None:
     ap.add_argument("--vllm-url", default=None, help="use a running vLLM server instead of loading the model")
     ap.add_argument("--compare", action="store_true", help="also show the base model's output (in-process only)")
     ap.add_argument("--share", action="store_true", help="create a public gradio.live link")
+    ap.add_argument("--host", default=None, help="address to listen on (0.0.0.0 to reach it from another machine)")
+    ap.add_argument("--port", type=int, default=None, help="port to listen on (Gradio's default is 7860)")
     args = ap.parse_args()
 
     import gradio as gr
@@ -106,7 +108,7 @@ def main() -> None:
                      "period end out of an earnings release. Research prototype: not investment advice and not a "
                      "trading system."),
         flagging_mode="never",
-    ).launch(share=args.share)
+    ).launch(share=args.share, server_name=args.host, server_port=args.port)
 
 
 if __name__ == "__main__":

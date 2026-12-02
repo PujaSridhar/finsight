@@ -212,3 +212,24 @@ def test_dashboard_computes_and_renders_from_the_log(tmp_path):
 def test_dashboard_handles_an_empty_log():
     stats = dashboard.compute([], [])
     assert stats["counts"]["answered"] == 0 and "No releases yet." in dashboard.render(stats)
+
+
+def test_live_summary_keeps_training_companies_apart(tmp_path):
+    import importlib.util
+    from pathlib import Path
+
+    spec = importlib.util.spec_from_file_location(
+        "live_summary", Path(__file__).resolve().parents[1] / "scripts" / "live_summary.py")
+    summary = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(summary)
+
+    w, store, _ = watcher(tmp_path)
+    w.backfill(date(2024, 10, 24))                      # ACME CORP, cik 1
+    live.score_all(FakeClient(), store, today=date(2024, 11, 5), log=lambda *a: None)
+    train = tmp_path / "train.jsonl"
+    train.write_text(json.dumps({"cik": 1}) + "\n")
+    text = summary.summarize(tmp_path / "live", [train])
+    assert "| Not in training | 0 | 0 |" in text
+    assert "| In training (earlier releases) | 1 | 1 | 100% |" in text
+    text = summary.summarize(tmp_path / "live", [tmp_path / "missing.jsonl"])
+    assert "| Not in training | 1 | 1 | 100% |" in text

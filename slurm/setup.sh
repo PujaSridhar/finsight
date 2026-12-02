@@ -2,6 +2,7 @@
 # Run on a Rutgers login node (iLab or rLab), never inside a job:
 #   bash slurm/setup.sh env        create the training venv (about 10 minutes, about 6 GB)
 #   bash slurm/setup.sh serve-env  create the vLLM venv, only needed for slurm/serve_eval_a100.sbatch
+#   bash slurm/setup.sh demo-env   create a small gradio venv, only needed for slurm/demo_a100.sbatch
 #   bash slurm/setup.sh download   fetch Mistral-7B into $HF_HOME; needs HF_TOKEN in the environment
 #   bash slurm/setup.sh check      show what is in place
 # Jobs run offline from these caches, so they work even if compute nodes have no internet.
@@ -61,6 +62,13 @@ case "${1:-check}" in
     "$SERVE_VENV/bin/pip" install -q -r requirements-serve.txt pyyaml
     "$SERVE_VENV/bin/python" -c "import vllm; print('vllm', vllm.__version__)"
     ;;
+  demo-env)
+    # The demo page only talks to the vLLM server over HTTP, so it needs gradio and no torch.
+    [ -x "$DEMO_VENV/bin/python" ] || "$PYTHON_BIN" -m venv "$DEMO_VENV"
+    "$DEMO_VENV/bin/pip" install -q --upgrade pip
+    "$DEMO_VENV/bin/pip" install -q "gradio>=5" "httpx>=0.27" "pydantic>=2"
+    "$DEMO_VENV/bin/python" -c "import gradio; print('gradio', gradio.__version__)"
+    ;;
   download)
     if [ -z "${HF_TOKEN:-}" ]; then
       echo "HF_TOKEN is not set. Export it in this shell (it is not written to disk), then run again." >&2
@@ -85,7 +93,8 @@ PY
       if [ -f "$f" ]; then echo "data:  $f ($(wc -l < "$f") rows)"; else echo "data:  MISSING $f"; fi
     done
     [ -x "$TRAIN_VENV/bin/python" ] && echo "venv:  $TRAIN_VENV" || echo "venv:  MISSING (bash slurm/setup.sh env)"
-    [ -x "$SERVE_VENV/bin/python" ] && echo "vllm:  $SERVE_VENV" || echo "vllm:  not set up (only needed for serve_eval)"
+    [ -x "$SERVE_VENV/bin/python" ] && echo "vllm:  $SERVE_VENV" || echo "vllm:  not set up (only needed for serve-eval, demo and live)"
+    [ -x "$DEMO_VENV/bin/python" ] && echo "demo:  $DEMO_VENV" || echo "demo:  not set up (only needed for the demo job)"
     if [ -d "$HF_HOME/hub/models--${MODEL_ID//\//--}" ]; then
       echo "model: cached ($(du -sh "$HF_HOME/hub/models--${MODEL_ID//\//--}" | cut -f1))"
     else
@@ -94,5 +103,5 @@ PY
     quota -vs 2>/dev/null | tail -n +1 || true
     ;;
   *)
-    echo "usage: bash slurm/setup.sh {env|serve-env|download|check}" >&2; exit 2 ;;
+    echo "usage: bash slurm/setup.sh {env|serve-env|demo-env|download|check}" >&2; exit 2 ;;
 esac

@@ -100,6 +100,37 @@ next to the fine-tuned run, and `COMPARISON.md` there is rebuilt with all three;
 python scripts/rutgers.py submit compare --gpu a100:1             # base and RAG; --systems rag for RAG only
 ```
 
+### The demo, privately (notebook 4)
+
+The demo page runs on an A100 next to vLLM, and you open it on your laptop through the SSH connection you already
+have. Nothing is published: only your laptop can see it. Pasting a release works anywhere; sec.gov URLs also need
+`SEC_USER_AGENT` set on your Mac, which `submit` passes along on the connection's input, never on a command line.
+
+```bash
+python scripts/rutgers.py setup serve-env      # once (skip if serve-eval already ran)
+python scripts/rutgers.py setup demo-env       # once: a small gradio environment, kept apart from vLLM
+python scripts/rutgers.py submit demo          # prints the job number
+python scripts/rutgers.py logs JOBID           # wait for "Demo is up" (vLLM takes a few minutes to load)
+python scripts/rutgers.py tunnel JOBID         # then open http://localhost:7860
+python scripts/rutgers.py tunnel JOBID --stop  # when you're done; `cancel JOBID` ends the job (2 hours by default)
+```
+
+### Real releases from EDGAR (notebook 6)
+
+`submit live` serves the adapter and runs the live watcher on the GPU node. By default it backfills past days
+from EDGAR's daily index: every earnings 8-K filed those days is answered, then scored against the figures the
+companies later filed in their 10-Qs, so days a few weeks old give a score straight away. Companies whose earlier
+releases were in the training data are reported apart, in `results/live_a100/SUMMARY.md`; the live page is in
+`results/live_a100/site/`. `fetch` brings both back. The job first checks that the GPU node can reach
+www.sec.gov and stops with a clear message if it can't.
+
+```bash
+export SEC_USER_AGENT="Your Name your.email@example.com"   # the SEC asks every client for this
+python scripts/rutgers.py submit live                                    # backfill 2026-10-28 and 2026-10-29
+python scripts/rutgers.py submit live --dates 2026-10-22,2026-10-23      # other past days
+python scripts/rutgers.py submit live --mode poll --hours 3 --begin 2026-12-03T06:00   # watch live (cluster time)
+```
+
 ## Without the helper (plain SSH)
 
 ```bash
@@ -155,6 +186,10 @@ Run step 2 (`connect`) yourself first, in your own terminal, so the password and
   `bash slurm/setup.sh env` on the login node.
 - **vLLM (serve-eval) fails to start with a CUDA or driver error**: the same mismatch in the vLLM venv; vLLM's
   install notes list builds for older CUDA versions.
+- **`tunnel` says it could not forward the port**: run `connect` again if the connection expired, or add
+  `--port 7861` if something on your laptop already uses 7860 (then open that port).
+- **The live job says the GPU node cannot reach www.sec.gov**: GPU nodes may have no internet. Nothing ran. The
+  watcher itself needs no GPU, so it would have to run on the login node against a running job's vLLM instead.
 - **`OSError: ... offline mode`**: the model was not cached. Run `download` again, then `check`.
 - **Out of disk**: run `quota -vs` on the cluster. Set `FINSIGHT_ROOT` to `/freespace/local/$USER/finsight` or
   `/filer/tmp1/$USER/finsight` (no quota, not backed up). Then repeat `push`, `setup env` and `download`.

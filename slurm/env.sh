@@ -7,6 +7,7 @@ export PIP_CACHE_DIR="${PIP_CACHE_DIR:-$FINSIGHT_ROOT/pip-cache}"
 export TMPDIR="$FINSIGHT_ROOT/tmp"                            # /tmp is capped at 3 GB on CS machines
 export TRAIN_VENV="${TRAIN_VENV:-$FINSIGHT_ROOT/venv-train}"    # transformers + peft + bitsandbytes
 export SERVE_VENV="${SERVE_VENV:-$FINSIGHT_ROOT/venv-serve}"    # vLLM pins its own torch, so it gets its own venv
+export DEMO_VENV="${DEMO_VENV:-$FINSIGHT_ROOT/venv-demo}"       # gradio for the demo page, kept apart from vLLM
 export PYTHON_BIN="${PYTHON_BIN:-/usr/bin/python3.12}"
 export MODEL_ID="${MODEL_ID:-mistralai/Mistral-7B-Instruct-v0.3}"
 mkdir -p "$FINSIGHT_ROOT" "$HF_HOME" "$PIP_CACHE_DIR" "$TMPDIR"

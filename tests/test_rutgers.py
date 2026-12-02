@@ -275,3 +275,105 @@ def test_wait_rides_out_a_brief_ssh_hiccup(monkeypatch, capsys):
     out = capsys.readouterr().out
     assert "job 1545674: RUNNING" in out
     assert "ended: COMPLETED" in out
+
+
+def test_submit_live_sends_the_sec_name_on_stdin(capsys, monkeypatch):
+    helper = load_helper()
+    monkeypatch.setenv("SEC_USER_AGENT", "Jane Doe jane@example.com")
+    seen = {}
+    real_run = helper.Cluster._run
+
+    def spy(self, argv, **kw):
+        seen["stdin"] = kw.get("stdin")
+        return real_run(self, argv, **kw)
+
+    monkeypatch.setattr(helper.Cluster, "_run", spy)
+    helper.main(["--dry-run", "submit", "live", "--dates", "2026-10-28,2026-10-29", "--time", "4:00:00"])
+    out = capsys.readouterr().out
+    assert "jane@example.com" not in out
+    assert seen["stdin"] == "Jane Doe jane@example.com\n"
+    assert "read -r SEC_USER_AGENT" in out
+    assert "MODE=backfill" in out and "2026-10-28 2026-10-29" in out
+    assert "--time=4:00:00" in out and "slurm/live_a100.sbatch" in out
+
+
+def test_submit_live_poll_can_start_later(capsys, monkeypatch):
+    helper = load_helper()
+    monkeypatch.setenv("SEC_USER_AGENT", "Jane Doe jane@example.com")
+    helper.main(["--dry-run", "submit", "live", "--mode", "poll", "--hours", "2.5", "--begin", "2026-12-03T06:00"])
+    out = capsys.readouterr().out
+    assert "MODE=poll" in out and "HOURS=2.5" in out and "--begin=2026-12-03T06:00" in out
+
+
+@pytest.mark.parametrize("argv, msg", [
+    (["submit", "live", "--dates", "Oct 28"], "--dates"),
+    (["submit", "live", "--mode", "watch"], "--mode"),
+    (["submit", "live", "--mode", "poll", "--hours", "three"], "--hours"),
+    (["submit", "demo", "--begin", "tomorrow; rm -rf ~"], "--begin"),
+    (["submit", "demo", "--time", "2h"], "--time"),
+])
+def test_submit_rejects_bad_options(argv, msg, monkeypatch):
+    helper = load_helper()
+    monkeypatch.setenv("SEC_USER_AGENT", "Jane Doe jane@example.com")
+    with pytest.raises(SystemExit) as e:
+        helper.main(["--dry-run", *argv])
+    assert msg in str(e.value)
+
+
+def test_submit_live_needs_the_sec_name(monkeypatch):
+    helper = load_helper()
+    monkeypatch.delenv("SEC_USER_AGENT", raising=False)
+    monkeypatch.setattr(helper.Cluster, "_run",
+                        lambda self, argv, **kw: pytest.fail("should stop before connecting"))
+    with pytest.raises(SystemExit) as e:
+        helper.main(["submit", "live"])
+    assert "SEC_USER_AGENT" in str(e.value)
+
+
+def test_submit_demo_works_without_the_sec_name(capsys, monkeypatch):
+    helper = load_helper()
+    monkeypatch.delenv("SEC_USER_AGENT", raising=False)
+    helper.main(["--dry-run", "submit", "demo"])
+    out = capsys.readouterr().out
+    assert "slurm/demo_a100.sbatch" in out and "SEC_USER_AGENT" not in out
+
+
+def test_demo_job_has_no_public_link():
+    text = (ROOT / "slurm/demo_a100.sbatch").read_text()
+    assert "--share" not in text.split("python app.py")[-1].split("app.py")[-1]
+    assert "--host 0.0.0.0" in text and "DEMO_VENV" in text
+
+
+def test_live_job_checks_sec_access_and_writes_where_fetch_looks():
+    helper = load_helper()
+    text = (ROOT / "slurm/live_a100.sbatch").read_text()
+    assert 'LIVE_DIR="results/live_a100"' in text and "cannot reach www.sec.gov" in text
+    assert "results/live_a100/" in (ROOT / "scripts/rutgers.py").read_text()
+    assert helper.JOBS["live"] == "slurm/live_a100.sbatch"
+
+
+def test_tunnel_forwards_to_the_jobs_node(monkeypatch, capsys):
+    helper = load_helper()
+    calls = []
+
+    def fake_run(self, argv, **kw):
+        calls.append(argv)
+        if "squeue" in " ".join(argv):
+            return subprocess.CompletedProcess(argv, 0, stdout="__finsight_output__\nRUNNING rlab2\n", stderr="")
+        return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(helper.Cluster, "_run", fake_run)
+    helper.main(["--user", "abc123", "tunnel", "1550001"])
+    fwd = calls[-1]
+    assert fwd[:2] == ["ssh", "-o"] and "-O" in fwd and "forward" in fwd
+    assert "7860:rlab2:7860" in fwd and fwd[-1] == "abc123@ilab1.cs.rutgers.edu"
+    assert "http://localhost:7860" in capsys.readouterr().out
+
+
+def test_tunnel_explains_a_job_that_is_not_running(monkeypatch):
+    helper = load_helper()
+    monkeypatch.setattr(helper.Cluster, "_run", lambda self, argv, **kw: subprocess.CompletedProcess(
+        argv, 0, stdout="__finsight_output__\nPENDING (AssocGrpNodeLimit)\n", stderr=""))
+    with pytest.raises(SystemExit) as e:
+        helper.main(["tunnel", "1550001"])
+    assert "PENDING" in str(e.value)
