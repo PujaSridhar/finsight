@@ -170,3 +170,25 @@ def test_tokenizer_dependencies_are_installed_everywhere():
         text = (ROOT / req).read_text()
         assert "sentencepiece" in text and "protobuf" in text, req
     assert "sentencepiece, google.protobuf" in (ROOT / "slurm" / "setup.sh").read_text()
+
+
+def test_submit_compare_dry_run(capsys):
+    helper = load_helper()
+    helper.main(["--user", "abc123", "--dry-run", "submit", "compare", "--gpu", "a100:1"])
+    out = capsys.readouterr().out
+    assert "base rag" in out
+    assert "sbatch --parsable -G a100:1 slurm/compare_a100.sbatch" in out
+
+
+def test_submit_compare_rejects_unknown_system(capsys):
+    helper = load_helper()
+    with pytest.raises(SystemExit) as e:
+        helper.main(["--dry-run", "submit", "compare", "--systems", "rag,finetuned"])
+    assert "base, rag" in str(e.value)
+
+
+def test_compare_job_writes_next_to_the_finetuned_run():
+    text = (ROOT / "slurm/compare_a100.sbatch").read_text()
+    assert "--out-dir results/compare_a100" in text
+    assert "--cpus-per-task" not in text
+    assert "--report" in text

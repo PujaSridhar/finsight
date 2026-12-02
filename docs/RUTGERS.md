@@ -91,6 +91,15 @@ python scripts/rutgers.py setup serve-env
 python scripts/rutgers.py submit serve-eval --gpu a100:1
 ```
 
+To fill the base and RAG rows of the comparison on the same GPU, run the two baselines on the 100 test releases
+the fine-tuned run used. RAG puts the two most similar training releases and their answers into the prompt, about
+three times the tokens, which is what ran out of memory on the 16 GB T4. Results land in `results/compare_a100/`
+next to the fine-tuned run, and `COMPARISON.md` there is rebuilt with all three; `fetch` brings it back.
+
+```bash
+python scripts/rutgers.py submit compare --gpu a100:1             # base and RAG; --systems rag for RAG only
+```
+
 ## Without the helper (plain SSH)
 
 ```bash

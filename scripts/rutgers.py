@@ -11,6 +11,7 @@ connection without prompting, which is what lets Claude Code drive the rest:
     python scripts/rutgers.py download               # Mistral-7B into the cluster cache; reads HF_TOKEN from your env
     python scripts/rutgers.py gpus                   # GPU type names, to check that a100 is the right one
     python scripts/rutgers.py submit train           # prints the job id
+    python scripts/rutgers.py submit compare         # base and RAG baselines on the same 100 test releases
     python scripts/rutgers.py wait JOBID             # polls squeue until the job ends, then shows the log tail
     python scripts/rutgers.py fetch                  # adapter, summary, loss curve and eval results back to your laptop
 
@@ -38,7 +39,9 @@ DEFAULT_ROOT = "/common/users/$USER/finsight"   # expanded on the cluster; overr
 PUSH_EXCLUDES = [".git/", "data/", "outputs/", "results/", "slurm-logs/", "logs/", "live/", "site/",
                  ".venv/", "venv/", "__pycache__/", ".pytest_cache/", ".ipynb_checkpoints/", "*.pyc"]
 DATA_FILES = ("train.jsonl", "val.jsonl", "test_earnings.jsonl")
-JOBS = {"train": "slurm/train_a100.sbatch", "serve-eval": "slurm/serve_eval_a100.sbatch"}
+JOBS = {"train": "slurm/train_a100.sbatch", "serve-eval": "slurm/serve_eval_a100.sbatch",
+        "compare": "slurm/compare_a100.sbatch"}
+COMPARE_SYSTEMS = ("base", "rag")
 OUTPUT_MARKER = "__finsight_output__"
 SLURM_STATES = {"PENDING", "RUNNING", "CONFIGURING", "COMPLETING", "COMPLETED", "FAILED", "CANCELLED", "TIMEOUT",
                 "PREEMPTED", "NODE_FAIL", "OUT_OF_MEMORY", "SUSPENDED", "REQUEUED", "RESIZING", "BOOT_FAIL",
@@ -218,6 +221,12 @@ def cmd_submit(c: Cluster, args) -> None:
     if args.job == "train":
         env.append(f"CONFIG={shlex.quote(args.config)}")
         env.append(f"RUN_EVAL={0 if args.no_eval else 1}")
+    elif args.job == "compare":
+        systems = [s.strip() for s in args.systems.split(",") if s.strip()]
+        bad = [s for s in systems if s not in COMPARE_SYSTEMS]
+        if not systems or bad:
+            sys.exit(f"--systems takes {', '.join(COMPARE_SYSTEMS)} (comma-separated); got {args.systems!r}")
+        env.append(f"SYSTEMS={shlex.quote(' '.join(systems))}")
     else:
         env.append(f"ADAPTER={shlex.quote(args.adapter)}")
     script = c.in_repo(f"mkdir -p slurm-logs && {' '.join(env)} sbatch --parsable -G {shlex.quote(args.gpu)} "
@@ -345,6 +354,8 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--config", default="configs/earnings_a100.yaml")
     p.add_argument("--no-eval", action="store_true", help="train only, skip the 100-release test run")
     p.add_argument("--adapter", default="outputs/finsight-earnings-a100/final")
+    p.add_argument("--systems", default="base,rag",
+                   help="compare job only: base and/or rag, comma-separated (default both)")
     p.set_defaults(fn=cmd_submit)
     p = sub.add_parser("status", help="squeue / sacct")
     p.add_argument("job_id", nargs="?", type=int, help="the number submit printed")
