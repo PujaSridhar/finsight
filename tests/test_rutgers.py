@@ -241,3 +241,37 @@ def test_connect_reuses_a_live_master(monkeypatch, tmp_path, capsys):
     helper.main(["--user", "abc123", "connect"])
     assert "Already connected" in capsys.readouterr().out
     assert not any("ControlMaster=yes" in a for argv in calls for a in argv)  # no second password prompt
+
+
+def fake_flaky_ssh(helper, monkeypatch, replies, master_up=True):
+    """Remote calls answer from `replies` as (exit code, stdout); ssh -O check reports the master as up or down."""
+    def run(argv, input=None, text=True, check=True, stdout=None, stderr=None):
+        if "-O" in argv:
+            return subprocess.CompletedProcess(argv, 0 if master_up else 255, stdout="", stderr="")
+        rc, out = replies.pop(0)
+        out = BANNER + helper.OUTPUT_MARKER + "\n" + out if rc == 0 else ""
+        return subprocess.CompletedProcess(argv, rc, stdout=out if stdout else None, stderr="")
+
+    monkeypatch.setattr(helper.subprocess, "run", run)
+    monkeypatch.setattr(helper.time, "sleep", lambda s: None)
+
+
+def test_wait_stops_with_a_clear_message_when_the_connection_is_gone(monkeypatch, capsys):
+    helper = load_helper()
+    fake_flaky_ssh(helper, monkeypatch, [(0, "PENDING\n"), (255, "")], master_up=False)
+    with pytest.raises(SystemExit) as e:
+        helper.main(["--user", "abc123", "wait", "1545674"])
+    msg = str(e.value)
+    assert "Lost the connection" in msg and "keeps going" in msg and "status 1545674" in msg
+    assert "PENDING" in msg
+    assert "ended: UNKNOWN" not in capsys.readouterr().out
+
+
+def test_wait_rides_out_a_brief_ssh_hiccup(monkeypatch, capsys):
+    helper = load_helper()
+    fake_flaky_ssh(helper, monkeypatch, [(0, "PENDING\n"), (255, ""), (0, "RUNNING\n"), (1, ""),
+                                         (0, "COMPLETED\n"), (0, "done: x\n")], master_up=True)
+    helper.main(["--user", "abc123", "wait", "1545674"])
+    out = capsys.readouterr().out
+    assert "job 1545674: RUNNING" in out
+    assert "ended: COMPLETED" in out

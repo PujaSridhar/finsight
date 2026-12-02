@@ -316,11 +316,37 @@ def job_state(stdout: str | None) -> str:
     return ""
 
 
+SSH_FAILED = 255  # ssh's own exit code when it can't reach the host or the shared connection is gone
+SSH_RETRIES = 3
+
+
+def lost_connection(job: int, last: str | None) -> None:
+    where = f" It was {last} when the connection dropped." if last else ""
+    sys.exit(f"Lost the connection to the cluster while waiting. Job {job} keeps going on its own.{where}\n"
+             f"Check on it later with `python scripts/rutgers.py connect`, then "
+             f"`python scripts/rutgers.py status {job}`.")
+
+
+def poll(c: Cluster, script: str, job: int, last: str | None, every: float) -> subprocess.CompletedProcess:
+    """Run a status query, riding out a brief network hiccup; stop with a clear message if the connection is gone.
+
+    An ssh failure used to look like an empty squeue (a job that had left the queue), so wait reported
+    "ended: UNKNOWN" for a job that was still pending."""
+    for attempt in range(SSH_RETRIES):
+        out = c.remote(script, capture=True, check=False, quiet=True)
+        if c.dry_run or out.returncode != SSH_FAILED:
+            return out
+        if not master_alive(c):
+            break
+        time.sleep(min(every, 10))
+    lost_connection(job, last)
+
+
 def cmd_wait(c: Cluster, args) -> None:
     job = int(args.job_id)
     last = None
     while True:
-        out = c.remote(f"squeue -h -j {job} -o %T 2>/dev/null", capture=True, check=False, quiet=True)
+        out = poll(c, f"squeue -h -j {job} -o %T 2>/dev/null", job, last, args.every)
         state = job_state(out.stdout)
         if c.dry_run:
             break
@@ -330,7 +356,7 @@ def cmd_wait(c: Cluster, args) -> None:
             print(f"{time.strftime('%H:%M:%S')} job {job}: {state}", flush=True)
             last = state
         time.sleep(args.every)
-    final = c.remote(f"sacct -j {job} -X -n -o State%20", capture=True, check=False, quiet=True)
+    final = poll(c, f"sacct -j {job} -X -n -o State%20", job, last, args.every)
     state = job_state(final.stdout) or "UNKNOWN"
     if state == "UNKNOWN":  # no accounting on this cluster: the job scripts end their log with "done:"
         log = c.remote(f'f=$({_job_log(job)}); tail -n 1 "$f" 2>/dev/null', capture=True, check=False, quiet=True)
