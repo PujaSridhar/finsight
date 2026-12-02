@@ -170,3 +170,108 @@ def test_tokenizer_dependencies_are_installed_everywhere():
         text = (ROOT / req).read_text()
         assert "sentencepiece" in text and "protobuf" in text, req
     assert "sentencepiece, google.protobuf" in (ROOT / "slurm" / "setup.sh").read_text()
+
+
+def test_submit_compare_dry_run(capsys):
+    helper = load_helper()
+    helper.main(["--user", "abc123", "--dry-run", "submit", "compare", "--gpu", "a100:1"])
+    out = capsys.readouterr().out
+    assert "base rag" in out
+    assert "sbatch --parsable -G a100:1 slurm/compare_a100.sbatch" in out
+
+
+def test_submit_compare_rejects_unknown_system(capsys):
+    helper = load_helper()
+    with pytest.raises(SystemExit) as e:
+        helper.main(["--dry-run", "submit", "compare", "--systems", "rag,finetuned"])
+    assert "base, rag" in str(e.value)
+
+
+def test_compare_job_writes_next_to_the_finetuned_run():
+    text = (ROOT / "slurm/compare_a100.sbatch").read_text()
+    assert "--out-dir results/compare_a100" in text
+    assert "--cpus-per-task" not in text
+    assert "--report" in text
+
+
+def fake_connect(helper, monkeypatch, tmp_path, checks):
+    """ssh -O check answers from `checks` in order; ssh -G names a socket under tmp_path; the login succeeds."""
+    monkeypatch.setattr(helper, "CONTROL_PATH", str(tmp_path / "cm-finsight-%C"))
+    monkeypatch.setattr(helper.sys.stdin, "isatty", lambda: True)
+    sock = tmp_path / "cm-finsight-abc123"
+    calls = []
+
+    def run(argv, input=None, text=True, check=True, stdout=None, stderr=None):
+        calls.append(argv)
+        rc, out = 0, ""
+        if "-O" in argv:
+            rc = checks.pop(0)
+        elif "-G" in argv:
+            out = f"user abc123\ncontrolpath {sock}\n"
+        return subprocess.CompletedProcess(argv, rc, stdout=out, stderr="")
+
+    monkeypatch.setattr(helper.subprocess, "run", run)
+    return sock, calls
+
+
+def test_connect_removes_a_stale_socket_and_checks_the_master(monkeypatch, tmp_path, capsys):
+    helper = load_helper()
+    sock, calls = fake_connect(helper, monkeypatch, tmp_path, checks=[255, 0])  # dead before, alive after
+    sock.write_text("")  # left over from an earlier session
+    helper.main(["--user", "abc123", "connect"])
+    out = capsys.readouterr().out
+    assert not sock.exists()
+    assert "Removed a stale connection file" in out
+    assert "Connected to abc123@ilab1.cs.rutgers.edu" in out
+    assert any("ControlMaster=yes" in a for a in calls[-2])  # the login itself, before the final check
+
+
+def test_connect_fails_loudly_when_no_master_starts(monkeypatch, tmp_path, capsys):
+    helper = load_helper()
+    fake_connect(helper, monkeypatch, tmp_path, checks=[255, 255])
+    with pytest.raises(SystemExit) as e:
+        helper.main(["--user", "abc123", "connect"])
+    assert "shared connection did not start" in str(e.value)
+    assert "Connected to" not in capsys.readouterr().out
+
+
+def test_connect_reuses_a_live_master(monkeypatch, tmp_path, capsys):
+    helper = load_helper()
+    _, calls = fake_connect(helper, monkeypatch, tmp_path, checks=[0])
+    helper.main(["--user", "abc123", "connect"])
+    assert "Already connected" in capsys.readouterr().out
+    assert not any("ControlMaster=yes" in a for argv in calls for a in argv)  # no second password prompt
+
+
+def fake_flaky_ssh(helper, monkeypatch, replies, master_up=True):
+    """Remote calls answer from `replies` as (exit code, stdout); ssh -O check reports the master as up or down."""
+    def run(argv, input=None, text=True, check=True, stdout=None, stderr=None):
+        if "-O" in argv:
+            return subprocess.CompletedProcess(argv, 0 if master_up else 255, stdout="", stderr="")
+        rc, out = replies.pop(0)
+        out = BANNER + helper.OUTPUT_MARKER + "\n" + out if rc == 0 else ""
+        return subprocess.CompletedProcess(argv, rc, stdout=out if stdout else None, stderr="")
+
+    monkeypatch.setattr(helper.subprocess, "run", run)
+    monkeypatch.setattr(helper.time, "sleep", lambda s: None)
+
+
+def test_wait_stops_with_a_clear_message_when_the_connection_is_gone(monkeypatch, capsys):
+    helper = load_helper()
+    fake_flaky_ssh(helper, monkeypatch, [(0, "PENDING\n"), (255, "")], master_up=False)
+    with pytest.raises(SystemExit) as e:
+        helper.main(["--user", "abc123", "wait", "1545674"])
+    msg = str(e.value)
+    assert "Lost the connection" in msg and "keeps going" in msg and "status 1545674" in msg
+    assert "PENDING" in msg
+    assert "ended: UNKNOWN" not in capsys.readouterr().out
+
+
+def test_wait_rides_out_a_brief_ssh_hiccup(monkeypatch, capsys):
+    helper = load_helper()
+    fake_flaky_ssh(helper, monkeypatch, [(0, "PENDING\n"), (255, ""), (0, "RUNNING\n"), (1, ""),
+                                         (0, "COMPLETED\n"), (0, "done: x\n")], master_up=True)
+    helper.main(["--user", "abc123", "wait", "1545674"])
+    out = capsys.readouterr().out
+    assert "job 1545674: RUNNING" in out
+    assert "ended: COMPLETED" in out

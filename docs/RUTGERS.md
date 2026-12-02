@@ -91,6 +91,15 @@ python scripts/rutgers.py setup serve-env
 python scripts/rutgers.py submit serve-eval --gpu a100:1
 ```
 
+To fill the base and RAG rows of the comparison on the same GPU, run the two baselines on the 100 test releases
+the fine-tuned run used. RAG puts the two most similar training releases and their answers into the prompt, about
+three times the tokens, which is what ran out of memory on the 16 GB T4. Results land in `results/compare_a100/`
+next to the fine-tuned run, and `COMPARISON.md` there is rebuilt with all three; `fetch` brings it back.
+
+```bash
+python scripts/rutgers.py submit compare --gpu a100:1             # base and RAG; --systems rag for RAG only
+```
+
 ## Without the helper (plain SSH)
 
 ```bash
@@ -128,6 +137,13 @@ Run step 2 (`connect`) yourself first, in your own terminal, so the password and
 
 ## If something goes wrong
 
+- **`SSH failed` right after `connect` said "Connected", or `ControlSocket ... already exists`**: a connection
+  file was left from an earlier session. `connect` now removes it and checks that the shared connection is up; if
+  it still fails, run `disconnect`, then `rm -f ~/.ssh/cm-finsight-*`, then `connect`.
+- **`wait` says "Lost the connection to the cluster"**: the job is unaffected and keeps its place in the queue.
+  You don't need `wait` running; `connect` and `status JOBID` whenever you like, and `fetch` once it says COMPLETED.
+- **A job sits in PENDING with `(AssocGrpNodeLimit)`**: your Slurm group already has all the nodes it may use at
+  once (your own other jobs count). It starts by itself when one frees up.
 - **`sbatch: error: Invalid generic resource`**: the GPU name differs. Use a name from `python scripts/rutgers.py gpus`.
 - **`Job rejected: Please do not specify the number of CPUs`**: the cluster sets CPUs itself. The job scripts no
   longer ask for any; pull the latest code, `push`, and submit again.

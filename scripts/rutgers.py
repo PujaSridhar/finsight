@@ -11,6 +11,7 @@ connection without prompting, which is what lets Claude Code drive the rest:
     python scripts/rutgers.py download               # Mistral-7B into the cluster cache; reads HF_TOKEN from your env
     python scripts/rutgers.py gpus                   # GPU type names, to check that a100 is the right one
     python scripts/rutgers.py submit train           # prints the job id
+    python scripts/rutgers.py submit compare         # base and RAG baselines on the same 100 test releases
     python scripts/rutgers.py wait JOBID             # polls squeue until the job ends, then shows the log tail
     python scripts/rutgers.py fetch                  # adapter, summary, loss curve and eval results back to your laptop
 
@@ -38,7 +39,9 @@ DEFAULT_ROOT = "/common/users/$USER/finsight"   # expanded on the cluster; overr
 PUSH_EXCLUDES = [".git/", "data/", "outputs/", "results/", "slurm-logs/", "logs/", "live/", "site/",
                  ".venv/", "venv/", "__pycache__/", ".pytest_cache/", ".ipynb_checkpoints/", "*.pyc"]
 DATA_FILES = ("train.jsonl", "val.jsonl", "test_earnings.jsonl")
-JOBS = {"train": "slurm/train_a100.sbatch", "serve-eval": "slurm/serve_eval_a100.sbatch"}
+JOBS = {"train": "slurm/train_a100.sbatch", "serve-eval": "slurm/serve_eval_a100.sbatch",
+        "compare": "slurm/compare_a100.sbatch"}
+COMPARE_SYSTEMS = ("base", "rag")
 OUTPUT_MARKER = "__finsight_output__"
 SLURM_STATES = {"PENDING", "RUNNING", "CONFIGURING", "COMPLETING", "COMPLETED", "FAILED", "CANCELLED", "TIMEOUT",
                 "PREEMPTED", "NODE_FAIL", "OUT_OF_MEMORY", "SUSPENDED", "REQUEUED", "RESIZING", "BOOT_FAIL",
@@ -145,18 +148,63 @@ def _rsync_has_info() -> bool:
     return "version 3" in first
 
 
+# -- the shared connection ------------------------------------------------------------------------------
+def master_alive(c: Cluster) -> bool:
+    """True when `connect` left a working master connection that other commands can reuse."""
+    out = c._run(["ssh", "-o", f"ControlPath={CONTROL_PATH}", "-O", "check", c.target],
+                 capture=True, capture_stderr=True, check=False)
+    return out.returncode == 0
+
+
+def control_sockets(c: Cluster) -> list[Path]:
+    """The socket file(s) CONTROL_PATH names for this target.
+
+    `ssh -G` prints the path with %C expanded; an older ssh may leave the token in, and then every
+    cm-finsight-* socket is a candidate (only this helper makes them)."""
+    out = c._run(["ssh", "-G", "-o", f"ControlPath={CONTROL_PATH}", c.target],
+                 capture=True, capture_stderr=True, check=False)
+    for line in (out.stdout or "").splitlines():
+        key, _, value = line.partition(" ")
+        if key.lower() == "controlpath" and value and "%" not in value:
+            return [Path(os.path.expanduser(value.strip()))]
+    return sorted(Path(CONTROL_PATH).parent.glob("cm-finsight-*"))
+
+
+def clear_stale_socket(c: Cluster) -> list[Path]:
+    """Remove socket files left by a connection that has ended (a reboot, a sleep, an expired session).
+
+    ssh will not start a new master over an existing socket file: it prints "ControlSocket ... already exists,
+    disabling multiplexing", logs in without sharing the connection, and every later command fails."""
+    removed = []
+    for sock in control_sockets(c):
+        if sock.name.startswith("cm-finsight-") and sock.exists():
+            sock.unlink()
+            removed.append(sock)
+    return removed
+
+
 # -- commands ---------------------------------------------------------------------------------------------
 def cmd_connect(c: Cluster, args) -> None:
     if not sys.stdin.isatty() and not c.dry_run:
         sys.exit("Run `python scripts/rutgers.py connect` yourself in a terminal: it asks for your password "
                  "and Duo approval, which only you should answer.")
     Path(CONTROL_PATH).parent.mkdir(mode=0o700, exist_ok=True)
+    if not c.dry_run:
+        if master_alive(c):
+            print(f"Already connected to {c.target}; other commands run without a password.")
+            return
+        for sock in clear_stale_socket(c):
+            print(f"Removed a stale connection file from an earlier session: {sock}")
     argv = [*c.ssh_cmd(interactive=True), "-o", "ControlMaster=yes", "-o", f"ControlPersist={args.hours}h",
             "-fN", c.target]
     c._run(argv)
-    if not c.dry_run:
-        print(f"Connected to {c.target}; the connection stays open for {args.hours} hours. "
-              "Other commands now run without a password.")
+    if c.dry_run:
+        return
+    if not master_alive(c):
+        sys.exit("Logged in, but the shared connection did not start, so other commands would fail.\n"
+                 "Run `python scripts/rutgers.py disconnect`, then `rm -f ~/.ssh/cm-finsight-*`, then connect again.")
+    print(f"Connected to {c.target}; the connection stays open for {args.hours} hours. "
+          "Other commands now run without a password.")
 
 
 def cmd_check(c: Cluster, args) -> None:
@@ -218,6 +266,12 @@ def cmd_submit(c: Cluster, args) -> None:
     if args.job == "train":
         env.append(f"CONFIG={shlex.quote(args.config)}")
         env.append(f"RUN_EVAL={0 if args.no_eval else 1}")
+    elif args.job == "compare":
+        systems = [s.strip() for s in args.systems.split(",") if s.strip()]
+        bad = [s for s in systems if s not in COMPARE_SYSTEMS]
+        if not systems or bad:
+            sys.exit(f"--systems takes {', '.join(COMPARE_SYSTEMS)} (comma-separated); got {args.systems!r}")
+        env.append(f"SYSTEMS={shlex.quote(' '.join(systems))}")
     else:
         env.append(f"ADAPTER={shlex.quote(args.adapter)}")
     script = c.in_repo(f"mkdir -p slurm-logs && {' '.join(env)} sbatch --parsable -G {shlex.quote(args.gpu)} "
@@ -262,11 +316,37 @@ def job_state(stdout: str | None) -> str:
     return ""
 
 
+SSH_FAILED = 255  # ssh's own exit code when it can't reach the host or the shared connection is gone
+SSH_RETRIES = 3
+
+
+def lost_connection(job: int, last: str | None) -> None:
+    where = f" It was {last} when the connection dropped." if last else ""
+    sys.exit(f"Lost the connection to the cluster while waiting. Job {job} keeps going on its own.{where}\n"
+             f"Check on it later with `python scripts/rutgers.py connect`, then "
+             f"`python scripts/rutgers.py status {job}`.")
+
+
+def poll(c: Cluster, script: str, job: int, last: str | None, every: float) -> subprocess.CompletedProcess:
+    """Run a status query, riding out a brief network hiccup; stop with a clear message if the connection is gone.
+
+    An ssh failure used to look like an empty squeue (a job that had left the queue), so wait reported
+    "ended: UNKNOWN" for a job that was still pending."""
+    for attempt in range(SSH_RETRIES):
+        out = c.remote(script, capture=True, check=False, quiet=True)
+        if c.dry_run or out.returncode != SSH_FAILED:
+            return out
+        if not master_alive(c):
+            break
+        time.sleep(min(every, 10))
+    lost_connection(job, last)
+
+
 def cmd_wait(c: Cluster, args) -> None:
     job = int(args.job_id)
     last = None
     while True:
-        out = c.remote(f"squeue -h -j {job} -o %T 2>/dev/null", capture=True, check=False, quiet=True)
+        out = poll(c, f"squeue -h -j {job} -o %T 2>/dev/null", job, last, args.every)
         state = job_state(out.stdout)
         if c.dry_run:
             break
@@ -276,7 +356,7 @@ def cmd_wait(c: Cluster, args) -> None:
             print(f"{time.strftime('%H:%M:%S')} job {job}: {state}", flush=True)
             last = state
         time.sleep(args.every)
-    final = c.remote(f"sacct -j {job} -X -n -o State%20", capture=True, check=False, quiet=True)
+    final = poll(c, f"sacct -j {job} -X -n -o State%20", job, last, args.every)
     state = job_state(final.stdout) or "UNKNOWN"
     if state == "UNKNOWN":  # no accounting on this cluster: the job scripts end their log with "done:"
         log = c.remote(f'f=$({_job_log(job)}); tail -n 1 "$f" 2>/dev/null', capture=True, check=False, quiet=True)
@@ -345,6 +425,8 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--config", default="configs/earnings_a100.yaml")
     p.add_argument("--no-eval", action="store_true", help="train only, skip the 100-release test run")
     p.add_argument("--adapter", default="outputs/finsight-earnings-a100/final")
+    p.add_argument("--systems", default="base,rag",
+                   help="compare job only: base and/or rag, comma-separated (default both)")
     p.set_defaults(fn=cmd_submit)
     p = sub.add_parser("status", help="squeue / sacct")
     p.add_argument("job_id", nargs="?", type=int, help="the number submit printed")

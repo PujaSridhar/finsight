@@ -32,37 +32,51 @@ same figures in machine-readable XBRL, which the SEC publishes.
 Held-out earnings releases from companies never seen in training, the same instruction for every system,
 100 test releases. Revenue and net income count as right within 0.5%, EPS within half a cent, period end exactly.
 
-| System | All 4 fields right | Revenue | Net income | Diluted EPS | Period | p50 latency | p95 latency |
-|---|---|---|---|---|---|---|---|
-| Base Mistral-7B-Instruct | 12% | 18% | 13% | 88% | 90% | 29.0 s | 33.2 s |
-| **FinSight (QLoRA, T4 run)** | **89%** | **93%** | **90%** | **91%** | **100%** | 30.1 s | 34.1 s |
-| **FinSight (QLoRA, A100 run)** | **94%** | **100%** | **94%** | **97%** | **100%** | 4.1 s\* | 4.9 s\* |
-| Base + 2 retrieved examples (RAG) | _not yet run_ | | | | | | |
-| Large hosted model (Claude) | _not yet run_ | | | | | | |
+| System | GPU | All 4 fields right | Revenue | Net income | Diluted EPS | Period | Prompt tokens | p50 latency | p95 latency |
+|---|---|---|---|---|---|---|---|---|---|
+| Base Mistral-7B-Instruct | T4 | 12% | 18% | 13% | 88% | 90% | 2,752 | 29.0 s | 33.2 s |
+| **FinSight (QLoRA, T4 run)** | T4 | **89%** | **93%** | **90%** | **91%** | **100%** | 2,752 | 30.1 s | 34.1 s |
+| Base Mistral-7B-Instruct | A100 | 14% | 20% | 15% | 88% | 91% | 2,752 | 1.85 s | 2.23 s |
+| Base + 2 retrieved examples (RAG) | A100 | 68% | 88% | 74% | 96% | 99% | 8,277 | 2.42 s | 2.66 s |
+| **FinSight (QLoRA, A100 run)** | A100 | **94%** | **100%** | **94%** | **97%** | **100%** | 2,752 | 4.09 s\* | 4.85 s\* |
+| **FinSight, A100 run, served with vLLM** | A100 | **94%**† | **100%** | **94%** | **96%** | **100%** | same | **1.00 s** | **1.05 s** |
+| Large hosted model (Claude) | | _not yet run_ | | | | | | | |
 
 Fine-tuning took the share of releases with every field right from 12% to 89% on a free T4, and the longer A100
-run took it to 94%. With 100 test releases, each figure carries roughly ±5 points of sampling error, so the jump
-from the base model is far larger than the noise; the step from 89% to 94% is within it.
+run took it to 94%. Retrieval is the strong alternative: showing the base model the two most similar training
+releases with their answers took it from 14% to 68%, but it triples the prompt and still misses about one release
+in three. With 100 test releases, each figure carries roughly ±5 points of sampling error, so those gaps are far
+larger than the noise; the step from 89% to 94% between the two training runs is within it, and so is base at 12%
+on the T4 against 14% on the A100.
 
-\* The A100 latencies are on a different GPU from the T4 rows, so compare them with each other, not across rows.
+Latencies only compare within a GPU, one release at a time.
+
+\* In 4-bit `transformers` the adapter runs unmerged on top of the quantized weights, which is why this row is
+slower than base on the same GPU; it is a test harness, not how the model is served. The vLLM row is the serving
+path ([scripts/serve_vllm.sh](scripts/serve_vllm.sh): FP8 weights plus the LoRA adapter), at about 1 s per release.
+
+† vLLM row: the eval gate's 50 fixed test releases, so ±7 points; 100% of its answers were valid JSON.
 
 **Why the wrong answers are wrong.** The comparison labels every wrong field by the trap it fell into:
 
 | | Wrong fields (of 400) | Main cause |
 |---|---|---|
-| Base | 191 | Units: 138 answers had the right figure at the wrong scale (for example millions read as dollars); then 30 other, 12 wrong sign, 10 wrong period, 1 likely non-GAAP |
+| Base (T4) | 191 | Units: 138 answers had the right figure at the wrong scale (for example millions read as dollars); then 30 other, 12 wrong sign, 10 wrong period, 1 likely non-GAAP |
+| RAG (A100) | 43 | Other: 30 wrong numbers that match none of the known traps; then 10 year-to-date, 1 likely non-GAAP, 1 wrong period, 1 wrong sign |
 | FinSight (T4 run) | 26 | Year-to-date: 22 answers took the year-to-date total instead of the quarter; then 2 year-ago quarter, 1 units, 1 other |
 | FinSight (A100 run) | 9 | Year-to-date: 6; then 2 year-ago quarter, 1 other |
 
-The base model mostly knows *which* number to read but not its scale. The fine-tuned model has learned the scale
+The base model mostly knows *which* number to read but not its scale. Two worked examples in the prompt fix the
+scale (no RAG answer was off by a unit), but not the harder reading mistakes. The fine-tuned model has learned the scale
 and the format, and its remaining mistake is a specific one: picking the year-to-date column in releases that print
 both. Three passes over the data on the A100 cut those from 22 to 6, and they remain the target for the next round
 of training data.
 
-**How it was run.** The base and T4 rows ran on a Kaggle T4 with the model loaded in 4-bit through Hugging Face
-`transformers`, one release at a time, about 2,750 tokens in and 65 out per release. The latencies above are that
-setup, not the vLLM server in [docs/PRODUCTION.md](docs/PRODUCTION.md). The A100 row ran the same way, with the same
-4-bit `transformers` setup, on one A100 on the Rutgers CS Slurm cluster at the end of its training job. Cost per 1K releases is left out because
+**How it was run.** The T4 rows ran on a Kaggle T4 with the model loaded in 4-bit through Hugging Face
+`transformers`, one release at a time, about 65 tokens out per release. The A100 rows ran the same way on one A100
+on the Rutgers CS Slurm cluster: the fine-tuned row at the end of its training job, base and RAG with
+`python scripts/rutgers.py submit compare` ([results/compare_a100/COMPARISON.md](results/compare_a100/COMPARISON.md)).
+The vLLM row is the served model from `submit serve-eval`. Cost per 1K releases is left out because
 no GPU price was set for the run.
 
 **T4 training run.** One pass over the 799 training releases that fit in 3,072 tokens (50 optimizer steps,
@@ -94,8 +108,6 @@ instead of 1, releases up to 4,096 tokens instead of 3,072, and the checkpoint w
 
 ### Still to run
 
-- **RAG baseline.** Base Mistral with two retrieved examples ran out of GPU memory on the 16 GB T4.
-  It needs the A100, or one retrieved example on the T4.
 - **Hosted model.** Optional; needs an `ANTHROPIC_API_KEY`.
 
 ![Training and validation loss, T4 run](results/loss_curve_earnings.png)

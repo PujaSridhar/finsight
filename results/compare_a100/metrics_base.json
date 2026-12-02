@@ -1,0 +1,29 @@
+{
+  "earnings": {
+    "n": 100,
+    "accuracy": 0.14,
+    "valid_json": 1.0,
+    "format_ok": 1.0,
+    "period_end": 0.91,
+    "revenue": 0.2,
+    "net_income": 0.15,
+    "eps_diluted": 0.88,
+    "errors": {
+      "scale": 134,
+      "other": 30,
+      "sign": 12,
+      "wrong_period": 9,
+      "likely_non_gaap": 1
+    }
+  },
+  "_cost_latency": {
+    "n": 100,
+    "errors": 0,
+    "mean_input_tokens": 2751.7,
+    "mean_output_tokens": 65.77,
+    "mean_latency_s": 1.9078151213540695,
+    "p50_latency_s": 1.8544588289223611,
+    "p95_latency_s": 2.2336634651292115,
+    "model": "mistralai/Mistral-7B-Instruct-v0.3"
+  }
+}
