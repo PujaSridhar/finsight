@@ -8,9 +8,8 @@ release and return them as JSON:
 {"period_end": "2024-09-28", "revenue": 94930000000, "net_income": 14736000000, "eps_diluted": 0.97}
 ```
 
-> **Speed:** about 4 s per release (p50) on an A100 with 4-bit `transformers`, one request at a time
-> (about 30 s on a free T4). Serving with vLLM on the A100 is the next measurement; this line will carry that
-> number once it's run.
+> **Speed:** about 1 s per release (p50 1.00 s, p95 1.05 s) served with vLLM on one A100, one request at a time,
+> at 94% fully right. The same adapter took 4.1 s in 4-bit `transformers` on the A100 and about 30 s on a free T4.
 
 The question this project answers with measurements, not claims: **is a fine-tuned small model worth it compared
 with prompting a base model, adding retrieval, or calling a large hosted model**, on accuracy, cost per release
@@ -75,11 +74,11 @@ Config: [`configs/earnings_a100.yaml`](configs/earnings_a100.yaml), on one A100 
 ([docs/RUTGERS.md](docs/RUTGERS.md)). Same data, prompt and LoRA shape as the T4 run; what changed is 3 passes
 instead of 1, releases up to 4,096 tokens instead of 3,072, and the checkpoint with the lowest validation loss kept.
 
-- Training: 186 optimizer steps (62 per pass, 16 releases per step, so nearly all 984 training releases against
-  799 on the T4), 87 min on the A100.
-- Validation loss: 0.0055 for the kept checkpoint, the one with the lowest validation loss, saved before the
-  last steps (the last evaluation, near the end of the third pass, was 0.0058), on the whole validation split. That split includes the longer
-  releases, so it isn't directly comparable with the T4's 0.0058.
+- Training: all 984 training releases (none too long at 4,096 tokens, against 799 on the T4), 186 optimizer steps,
+  87 min on the A100.
+- Validation loss: 0.0055 for the kept checkpoint, step 100 of 186 (the last evaluation, near the end of the third
+  pass, was 0.0058). That is on all 102 validation releases, longer ones included, so it isn't directly
+  comparable with the T4's 0.0058.
 - Test, all 4 fields right: 94% (T4 run: 89%).
 - Year-to-date errors: 6 (T4 run: 22).
 - Speed with `transformers` in 4-bit on the A100, one release at a time: 4.1 s p50, 4.9 s p95.
@@ -87,11 +86,11 @@ instead of 1, releases up to 4,096 tokens instead of 3,072, and the checkpoint w
   50 fixed test releases: 94% fully right and 100% valid JSON; period end 100%, revenue 100%, net income 94%,
   diluted EPS 96%. The 3 releases it missed had 5 wrong fields between them: 2 year-to-date, 2 year-ago quarter, 1 other.
   The same score as `transformers` in 4-bit, so FP8 serving costs no accuracy on this sample (±7 points at n=50).
-- Serving speed with vLLM on the A100, p50 / p95 per release: _pending_ (from `results/latency_vllm_a100.json`,
-  written by `python scripts/rutgers.py submit serve-eval`).
+- Serving speed with vLLM on the A100, one release at a time over the same 50 releases: 1.00 s p50, 1.05 s p95,
+  0.99 s mean ([results/latency_vllm_a100.json](results/latency_vllm_a100.json)). That is about 4 times faster than
+  4-bit `transformers` on the same GPU.
 
-<!-- Loss curve: add ![Training and validation loss, A100 run](results/loss_curve_earnings_a100.png) after
-`python scripts/rutgers.py fetch` brings the image back. -->
+![Training and validation loss, A100 run](results/loss_curve_earnings_a100.png)
 
 ### Still to run
 
