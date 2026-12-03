@@ -302,7 +302,15 @@ def sec_user_agent(required: bool, dry_run: bool) -> str:
 
 READ_UA = "IFS= read -r SEC_USER_AGENT; export SEC_USER_AGENT; "
 LIVE_DIR = "results/live_a100"
+LIVE_DIR_RE = re.compile(r"^results/[A-Za-z0-9_.-]+$")
 LOGIN_PY = 'source slurm/env.sh && source "$TRAIN_VENV/bin/activate" && '
+
+
+def live_dir(args) -> str:
+    d = args.live_dir.strip().rstrip("/")
+    if not LIVE_DIR_RE.match(d):
+        sys.exit(f"--live-dir takes a folder under results/, like results/live_a100_v2; got {args.live_dir!r}")
+    return d
 
 
 def cmd_submit(c: Cluster, args) -> None:
@@ -336,7 +344,9 @@ def cmd_submit(c: Cluster, args) -> None:
         dates = [d.strip() for d in args.dates.split(",") if d.strip()]
         if not dates or not all(DATE_RE.match(d) for d in dates):
             sys.exit(f"--dates takes past days like 2026-10-28,2026-10-29; got {args.dates!r}")
-        fetch = " && ".join(f"python -m finsight.live --live-dir {LIVE_DIR} backfill --date {d} --fetch-only"
+        out_dir = live_dir(args)
+        env.append(f"LIVE_DIR={out_dir}")
+        fetch = " && ".join(f"python -m finsight.live --live-dir {out_dir} backfill --date {d} --fetch-only"
                             for d in dates)
         before = f"( {LOGIN_PY}{fetch} ) && "
         if not c.dry_run:
@@ -365,18 +375,24 @@ def cmd_submit(c: Cluster, args) -> None:
         print(f"  watch it:  python scripts/rutgers.py wait {job_id}")
         print(f"  log:       python scripts/rutgers.py logs {job_id}")
         if args.job == "live":
-            print("  once it has finished:  python scripts/rutgers.py score-live, then python scripts/rutgers.py fetch")
+            again = "" if args.live_dir == LIVE_DIR else f" --live-dir {args.live_dir}"
+            print(f"  once it has finished:  python scripts/rutgers.py score-live{again}, "
+                  "then python scripts/rutgers.py fetch")
 
 
 def cmd_score_live(c: Cluster, args) -> None:
     """Score the live job's answers on the login node, which can reach the SEC, and build the page and summary."""
     ua = sec_user_agent(required=True, dry_run=c.dry_run)
+    d = live_dir(args)
+    # Companies count as seen in training if any adapter trained on them (v2 adds banks to the v1 data).
+    train = "data/earnings/train.jsonl data/earnings/val.jsonl"
+    train += " $(ls data/earnings_v2/train.jsonl data/earnings_v2/val.jsonl 2>/dev/null)"
     script = c.in_repo(
         f"{READ_UA}{LOGIN_PY}"
-        f"python -m finsight.live --live-dir {LIVE_DIR} score && "
-        f"python -m finsight.dashboard --live {LIVE_DIR} --out {LIVE_DIR}/site && "
-        f"python scripts/live_summary.py {LIVE_DIR} --train data/earnings/train.jsonl data/earnings/val.jsonl"
-        f" | tee {LIVE_DIR}/SUMMARY.md")
+        f"python -m finsight.live --live-dir {d} score && "
+        f"python -m finsight.dashboard --live {d} --out {d}/site && "
+        f"python scripts/live_summary.py {d} --train {train}"
+        f" | tee {d}/SUMMARY.md")
     out = c.remote(script, capture=True, check=False, stdin=(ua + "\n") if ua else None)
     if c.dry_run:
         return
@@ -385,6 +401,32 @@ def cmd_score_live(c: Cluster, args) -> None:
     if out.returncode != 0:
         sys.exit(f"scoring stopped (exit code {out.returncode}); see the error above.")
     print("Scored. Copy everything to this Mac with:  python scripts/rutgers.py fetch")
+
+
+BUILD_NULL_LOG = "slurm-logs/finsight-build-null.out"
+
+
+def cmd_build_null(c: Cluster, args) -> None:
+    """Build data/earnings_v2 on the login node (it needs the SEC, which the GPU nodes can't reach): the training
+    data plus releases from companies that file no total revenue. It runs in the background, so a dropped
+    connection doesn't stop it; --log shows how far it got."""
+    if args.log:
+        c.show(c.in_repo(f'if [ -f {BUILD_NULL_LOG} ]; then tail -n {int(args.lines)} {BUILD_NULL_LOG}; '
+                         f'else echo "not started yet: run build-null first"; fi'))
+        return
+    if not DATE_RE.match(args.until):
+        sys.exit(f"--until takes a day like 2026-09-30; got {args.until!r}")
+    ua = sec_user_agent(required=True, dry_run=c.dry_run)
+    cmd = (f"python -m finsight.earnings --null-revenue --base data/earnings --out data/earnings_v2 "
+           f"--companies {int(args.companies)} --until {args.until} --per-company {int(args.per_company)}")
+    script = c.in_repo(f"mkdir -p slurm-logs && {READ_UA}{LOGIN_PY}"
+                       f"nohup {cmd} > {BUILD_NULL_LOG} 2>&1 < /dev/null & echo started")
+    c.remote(script, capture=True, check=False, stdin=(ua + "\n") if ua else None)
+    if not c.dry_run:
+        print("Building data/earnings_v2 on the login node (about 15 to 30 minutes; it keeps going if the "
+              "connection drops).")
+        print("  progress:  python scripts/rutgers.py build-null --log")
+        print("  done when the log ends with the stats, including null_revenue_examples")
 
 
 def cmd_status(c: Cluster, args) -> None:
@@ -506,6 +548,8 @@ def cmd_fetch(c: Cluster, args) -> None:
     # Results the jobs write; any that a job didn't produce are skipped.
     for rel in ("results/compare_a100/", "results/loss_curve_earnings_a100.png", "results/ci_baseline_a100.json",
                 "results/ci_sample_a100.jsonl", "results/latency_vllm_a100.json", "results/live_a100/",
+                "results/compare_v2/", "results/loss_curve_earnings_v2.png", "results/live_a100_v2/",
+                "data/earnings_v2/stats.json",
                 "slurm-logs/"):
         dst = REPO / rel
         (dst if rel.endswith("/") else dst.parent).mkdir(parents=True, exist_ok=True)
@@ -554,11 +598,20 @@ def main(argv: list[str] | None = None) -> None:
                    help="compare job only: base and/or rag, comma-separated (default both)")
     p.add_argument("--dates", default="2026-10-28,2026-10-29",
                    help="live job only: past days, comma-separated (default two late-October days)")
+    p.add_argument("--live-dir", default=LIVE_DIR, help=f"live job only: where the log goes (default {LIVE_DIR})")
     p.add_argument("--begin", default=None, help="start no earlier than this cluster time, e.g. 2026-12-03T06:00")
     p.add_argument("--time", default=None, help="job time limit, e.g. 4:00:00 (the job script sets a default)")
     p.set_defaults(fn=cmd_submit)
-    sub.add_parser("score-live", help="score the live job's answers on the login node (SEC_USER_AGENT)").set_defaults(
-        fn=cmd_score_live)
+    p = sub.add_parser("score-live", help="score the live job's answers on the login node (SEC_USER_AGENT)")
+    p.add_argument("--live-dir", default=LIVE_DIR, help=f"default {LIVE_DIR}")
+    p.set_defaults(fn=cmd_score_live)
+    p = sub.add_parser("build-null", help="build data/earnings_v2 with bank releases on the login node (SEC_USER_AGENT)")
+    p.add_argument("--companies", type=int, default=1500, help="largest N companies to scan for banks and the like")
+    p.add_argument("--until", default="2026-09-30", help="only releases filed by this day (keeps the live days out)")
+    p.add_argument("--per-company", type=int, default=3)
+    p.add_argument("--log", action="store_true", help="show how far the build got")
+    p.add_argument("-n", "--lines", type=int, default=30)
+    p.set_defaults(fn=cmd_build_null)
     p = sub.add_parser("tunnel", help="open a running demo job on this laptop at http://localhost:7860")
     p.add_argument("job_id", type=int)
     p.add_argument("--port", default=DEMO_PORT, type=int)

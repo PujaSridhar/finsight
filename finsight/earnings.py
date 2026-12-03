@@ -38,17 +38,18 @@ MONEY_FIELDS = ("revenue", "net_income")
 INSTRUCTION = (
     "You extract figures from a company's quarterly earnings press release. Report the figures for the most "
     "recent three-month quarter the release covers, not the year-ago quarter and not year-to-date totals. "
-    "Report GAAP figures, not adjusted or non-GAAP ones. Give amounts in US dollars as plain numbers "
-    "(a table 'in millions' showing 1,234 means 1234000000). Use null for anything the release does not state.\n"
+    "Report GAAP figures, not adjusted or non-GAAP ones. Give amounts in US dollars as plain numbers, scaled by "
+    "the unit the table states (thousands or millions). Use null for anything the release does not state.\n"
     "Reply with only a JSON object with these keys:\n"
     '  "period_end": last day of the quarter, YYYY-MM-DD\n'
-    '  "revenue": total revenue (net sales) for the quarter\n'
+    '  "revenue": total revenue (net sales) for the quarter; null if the company reports no total revenue line, '
+    'as most banks don\'t\n'
     '  "net_income": GAAP net income (loss) attributable to the company; negative for a loss\n'
     '  "eps_diluted": GAAP diluted earnings (loss) per share'
 )
 
-# XBRL tags tried in order. Companies use different revenue tags; banks and insurers often use none of
-# these, and are skipped rather than mislabeled.
+# XBRL tags tried in order. Companies use different revenue tags. Banks and some insurers and REITs use none of
+# these: their income statement has no total revenue line, so their label's revenue is null (build --null-revenue).
 XBRL_TAGS = {
     "revenue": ["Revenues", "RevenueFromContractWithCustomerExcludingAssessedTax", "SalesRevenueNet",
                 "RevenueFromContractWithCustomerIncludingAssessedTax", "SalesRevenueGoodsNet"],
@@ -138,6 +139,8 @@ def classify_error(field: str, pred, gold, distractors: dict, text: str = "") ->
     """Why a field is wrong, for the error analysis in the README."""
     if field_correct(field, pred, gold):
         return "correct"
+    if gold is None:
+        return "should_be_null"  # a figure the company does not report, made up or borrowed from elsewhere
     if pred is None:
         return "missing"
     if field == "period_end":
@@ -265,6 +268,51 @@ def label_for_release(companyfacts: dict, filed: str) -> tuple[dict | None, dict
     return label, distractors, "ok"
 
 
+def has_revenue_tags(companyfacts: dict) -> bool:
+    """Does the company file a total-revenue figure under any of the tags the labels use?"""
+    return bool(tag_facts(companyfacts, "revenue"))
+
+
+def label_null_revenue(companyfacts: dict, filed: str) -> tuple[dict | None, dict, str]:
+    """Label for a company that files no total revenue (most banks): revenue is null, the quarter comes from net
+    income, and net income and EPS are labeled as in label_for_release."""
+    if has_revenue_tags(companyfacts):
+        return None, {}, "has_revenue"
+    filed_d = date.fromisoformat(filed)
+    ends = {f["end"] for _, facts in tag_facts(companyfacts, "net_income") for f in facts
+            if is_quarter(f) and RELEASE_LAG_DAYS[0] <= (filed_d - date.fromisoformat(f["end"])).days
+            <= RELEASE_LAG_DAYS[1]}
+    if not ends:
+        return None, {}, "no_quarter"
+    end = max(ends)
+    label, distractors = {"period_end": end, "revenue": None}, {}
+    prior_end = _shift_year(end, -1)
+    for field in ("net_income", "eps_diluted"):
+        for _, facts in tag_facts(companyfacts, field):
+            q = [f for f in facts if is_quarter(f)]
+            fact = _first_filed([f for f in q if f["end"] == end], filed)
+            if fact is None:
+                continue
+            prior = _first_filed([f for f in q if abs((date.fromisoformat(f["end"]) - prior_end).days) <= 7])
+            ytd = _first_filed([f for f in facts if f["end"] == end and f["start"] < fact["start"]
+                                and not is_quarter(f)])
+            label[field] = fact["val"]
+            distractors[field] = {"prior_year_quarter": prior["val"] if prior else None,
+                                  "year_to_date": ytd["val"] if ytd else None}
+            break
+        else:
+            return None, {}, f"no_{field}"
+    return label, distractors, "ok"
+
+
+def label_any(companyfacts: dict, filed: str) -> tuple[dict | None, dict, str]:
+    """label_for_release, or label_null_revenue for a company that files no total revenue at all."""
+    label, distractors, why = label_for_release(companyfacts, filed)
+    if label is None and why == "no_quarter" and not has_revenue_tags(companyfacts):
+        return label_null_revenue(companyfacts, filed)
+    return label, distractors, why
+
+
 def number_forms(value: float, field: str) -> list[str]:
     """How a figure is printed in a release's tables: 94,930 (millions), 94,930,000 (thousands), 0.97 (EPS)."""
     v = abs(value)
@@ -282,6 +330,8 @@ def verify(label: dict, text: str) -> list[str]:
     """Fields of the label whose value cannot be found in the release text (empty list = verified)."""
     missing = []
     for field in ("revenue", "net_income", "eps_diluted"):
+        if label.get(field) is None:  # nothing to find: a null label (no total revenue) is checked by its absence
+            continue
         forms = number_forms(label[field], field)
         if not any(re.search(r"(?<![\d.,])" + re.escape(f) + r"(?![\d,]|\.\d)", text) for f in forms):
             missing.append(field)
@@ -296,9 +346,11 @@ def company_split(cik: int, val_frac: float = 0.05, test_frac: float = 0.15) -> 
     return "test" if h < test_frac else ("val" if h < test_frac + val_frac else "train")
 
 
-def build_records_for_company(client, company: dict, since: str, max_chars: int) -> tuple[list[dict], Counter]:
+def build_records_for_company(client, company: dict, since: str, max_chars: int, labeler=None,
+                              until: str | None = None, per_company: int | None = None) -> tuple[list[dict], Counter]:
     from .edgar import release_excerpt
 
+    labeler = labeler or label_for_release
     reasons: Counter = Counter()
     cik = company["cik"]
     try:
@@ -307,9 +359,16 @@ def build_records_for_company(client, company: dict, since: str, max_chars: int)
     except Exception as e:  # a company with no XBRL facts returns 404
         reasons[f"company_{type(e).__name__}"] += 1
         return [], reasons
+    if labeler is label_null_revenue and has_revenue_tags(facts):
+        reasons["has_revenue"] += 1
+        return [], reasons
+    if until:
+        filings = [f for f in filings if f["filed"] <= until]
     records = []
-    for filing in filings:
-        label, distractors, why = label_for_release(facts, filing["filed"])
+    for filing in sorted(filings, key=lambda f: f["filed"], reverse=True):
+        if per_company and len(records) >= per_company:
+            break
+        label, distractors, why = labeler(facts, filing["filed"])
         if label is None:
             reasons[why] += 1
             continue
@@ -367,6 +426,67 @@ def build(out_dir: Path, raw_dir: Path, n_companies: int, since: str, max_chars:
     return stats
 
 
+FINANCE_SIC = (6000, 6799)  # banks, credit, brokers, insurers, real estate: where "no total revenue line" lives
+
+
+def build_null_revenue(out_dir: Path, base_dir: Path, raw_dir: Path, n_companies: int, since: str,
+                       until: str | None, max_chars: int, per_company: int = 3, seed: int = 42) -> dict:
+    """Add releases from companies that file no total revenue (revenue labeled null) to a copy of the base data.
+
+    The base build keeps a release only if all four figures can be labeled, so the model never saw a correct
+    null and, on a bank's release, made one up (the live run found 22 of 516 answers copying the instruction's
+    example number). This adds such releases, a few per company for variety, split by company with the same hash
+    as the base data. The base test file is copied unchanged, so earlier results stay comparable, and the new
+    releases' test share goes to test_null.jsonl."""
+    from .edgar import SECClient
+
+    client = SECClient(raw_dir / "sec")
+    companies = client.companies()[:n_companies]
+    base = {s: [json.loads(l) for l in (base_dir / n).read_text().splitlines() if l.strip()]
+            for s, n in (("train", "train.jsonl"), ("val", "val.jsonl"), ("test", "test_earnings.jsonl"))}
+    base_ciks = {r["cik"] for rows in base.values() for r in rows}
+    splits: dict[str, list[dict]] = {"train": [], "val": [], "test": []}
+    reasons: Counter = Counter()
+    for i, c in enumerate(companies, 1):
+        if c["cik"] in base_ciks:
+            continue
+        try:
+            sic = int(client.submissions(c["cik"]).get("sic") or 0)
+        except Exception as e:
+            reasons[f"submissions_{type(e).__name__}"] += 1
+            continue
+        if not FINANCE_SIC[0] <= sic <= FINANCE_SIC[1]:
+            continue
+        recs, why = build_records_for_company(client, c, since, max_chars, labeler=label_null_revenue,
+                                              until=until, per_company=per_company)
+        reasons.update(why)
+        splits[company_split(c["cik"])].extend(recs)
+        if recs:
+            print(f"[{i}/{len(companies)}] {c['ticker']}: {len(recs)} releases kept "
+                  f"(running total {sum(map(len, splits.values()))})")
+    rng = random.Random(seed)
+    for rows in splits.values():
+        rows.sort(key=lambda r: r["id"])
+        rng.shuffle(rows)
+    assert not ({r["cik"] for r in splits["train"]} & {r["cik"] for r in splits["test"]}), "company leak"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    train = base["train"] + splits["train"]
+    val = base["val"] + splits["val"]
+    random.Random(seed).shuffle(train)
+    files = {"train.jsonl": train, "val.jsonl": val, "test_earnings.jsonl": base["test"],
+             "test_null.jsonl": splits["test"]}
+    for name, rows in files.items():
+        (out_dir / name).write_text("".join(json.dumps(r) + "\n" for r in rows))
+    stats = {"base": str(base_dir), "companies_scanned": len(companies), "since": since, "until": until,
+             "per_company": per_company, "null_revenue_examples": {s: len(r) for s, r in splits.items()},
+             "null_revenue_companies": {s: len({r["cik"] for r in rows}) for s, rows in splits.items()},
+             "examples": {n[:-6]: len(r) for n, r in files.items()},
+             "outcomes": dict(reasons.most_common())}
+    (out_dir / "stats.json").write_text(json.dumps(stats, indent=2))
+    print(json.dumps(stats, indent=2))
+    return stats
+
+
 def main() -> None:
     from .edgar import EXCERPT_CHARS
 
@@ -377,7 +497,18 @@ def main() -> None:
     ap.add_argument("--since", default="2019-01-01")
     ap.add_argument("--max-chars", type=int, default=EXCERPT_CHARS, help="release excerpt length the model reads")
     ap.add_argument("--n-test", type=int, default=300)
+    ap.add_argument("--null-revenue", action="store_true",
+                    help="add releases from companies that file no total revenue (banks) to --base, into --out")
+    ap.add_argument("--base", default="data/earnings", help="--null-revenue: the data to add to")
+    ap.add_argument("--until", default=None, help="--null-revenue: only releases filed on or before this day")
+    ap.add_argument("--per-company", type=int, default=3, help="--null-revenue: latest releases kept per company")
     args = ap.parse_args()
+    if args.null_revenue:
+        if Path(args.out).resolve() == Path(args.base).resolve():
+            ap.error("--out must differ from --base, so the original data stays as it was")
+        build_null_revenue(Path(args.out), Path(args.base), Path(args.raw), args.companies, args.since, args.until,
+                           args.max_chars, args.per_company)
+        return
     build(Path(args.out), Path(args.raw), args.companies, args.since, args.max_chars, n_test=args.n_test)
 
 

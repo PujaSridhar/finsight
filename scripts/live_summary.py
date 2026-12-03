@@ -48,6 +48,17 @@ def _row(name: str, stats: dict) -> str:
             f"{_pct(v['all_correct']) if v.get('n') else 'n/a'} (n={v.get('n', 0)}) |")
 
 
+def banks_line(scores: list[dict]) -> str:
+    """Companies that file no total revenue (most banks): did the model leave revenue null, as it should?"""
+    rows = [s for s in scores if s.get("status") == "scored" and s.get("label", {}).get("revenue", 0) is None]
+    if not rows:
+        return "Companies that file no total revenue (most banks): none scored yet."
+    n = len(rows)
+    made_up = sum(s.get("revenue_error") == "should_be_null" for s in rows)
+    return (f"Companies that file no total revenue (most banks): {n} scored; revenue correctly left null in "
+            f"{_pct((n - made_up) / n)}, made up in {made_up}; all four right {_pct(sum(s['all_correct'] for s in rows) / n)}.")
+
+
 def summarize(live_dir: Path, train_files: list[Path]) -> str:
     store = Store(live_dir)
     seen = training_ciks(train_files)
@@ -77,6 +88,8 @@ def summarize(live_dir: Path, train_files: list[Path]) -> str:
         "Model time per release: p50 "
         + ("n/a" if lat["model_ms_p50"] is None else f"{lat['model_ms_p50'] / 1000:.2f} s")
         + ", p95 " + ("n/a" if lat["model_ms_p95"] is None else f"{lat['model_ms_p95'] / 1000:.2f} s") + ".",
+        "",
+        banks_line(scores),
         "",
         "Wrong fields by cause (figures in text): "
         + (", ".join(f"{k} {v}" for k, v in every["errors"].items()) or "none") + ".",

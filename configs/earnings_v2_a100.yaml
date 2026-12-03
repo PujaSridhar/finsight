@@ -1,0 +1,54 @@
+# FinSight v2 on one A100: configs/earnings_a100.yaml with one change in the data. The first live run found 22 of
+# 516 answers making up a revenue (copying the instruction's example number), nearly all for banks, insurers and
+# REITs whose income statement has no total revenue line. The v1 data kept a release only if all four figures
+# could be labeled, so the model had never seen a correct null. data/earnings_v2 is the v1 data plus a few
+# releases each from such companies, with revenue labeled null (python scripts/rutgers.py build-null); its
+# test_earnings.jsonl is the v1 test file unchanged, and the new companies' test releases are in test_null.jsonl.
+# The instruction no longer contains an example number and says when revenue is null.
+
+task: earnings
+model_id: mistralai/Mistral-7B-Instruct-v0.3
+data_dir: data/earnings_v2
+output_dir: outputs/finsight-earnings-v2
+loss_curve: results/loss_curve_earnings_v2.png
+eval_out_dir: results/compare_v2
+compare_with_adapter: outputs/finsight-earnings-a100/final   # v1 on the new bank test releases, for a before/after
+seed: 42
+init_adapter: null
+
+# Data
+max_train_examples: 2000
+max_val_examples: 200
+max_seq_len: 4096
+
+# QLoRA (unchanged)
+load_in_4bit: true
+bnb_4bit_quant_type: nf4
+bnb_4bit_use_double_quant: true
+lora_r: 16
+lora_alpha: 32
+lora_dropout: 0.05
+lora_target_modules: [q_proj, k_proj, v_proj, o_proj, gate_proj, up_proj, down_proj]
+
+# Optimisation (unchanged)
+num_train_epochs: 3
+per_device_train_batch_size: 4
+per_device_eval_batch_size: 4
+gradient_accumulation_steps: 4
+learning_rate: 2.0e-4
+lr_scheduler_type: cosine
+warmup_ratio: 0.03
+weight_decay: 0.0
+max_grad_norm: 0.3
+optim: paged_adamw_8bit
+fp16: false
+bf16: true
+gradient_checkpointing: true
+
+# Logging / checkpoints
+logging_steps: 5
+eval_steps: 20
+save_steps: 20
+save_total_limit: 3
+load_best_model_at_end: true
+report_to: none
