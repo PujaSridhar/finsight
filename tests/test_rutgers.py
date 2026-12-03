@@ -201,7 +201,7 @@ def fake_connect(helper, monkeypatch, tmp_path, checks):
     sock = tmp_path / "cm-finsight-abc123"
     calls = []
 
-    def run(argv, input=None, text=True, check=True, stdout=None, stderr=None):
+    def run(argv, input=None, text=True, check=True, stdout=None, stderr=None, timeout=None):
         calls.append(argv)
         rc, out = 0, ""
         if "-O" in argv:
@@ -223,7 +223,8 @@ def test_connect_removes_a_stale_socket_and_checks_the_master(monkeypatch, tmp_p
     assert not sock.exists()
     assert "Removed a stale connection file" in out
     assert "Connected to abc123@ilab1.cs.rutgers.edu" in out
-    assert any("ControlMaster=yes" in a for a in calls[-2])  # the login itself, before the final check
+    assert any("ControlMaster=yes" in a for a in calls[-3])  # the login itself, before the final check and probe
+    assert calls[-1][-1] == "true"  # the probe runs a no-op on the cluster through the new master
 
 
 def test_connect_fails_loudly_when_no_master_starts(monkeypatch, tmp_path, capsys):
@@ -245,7 +246,7 @@ def test_connect_reuses_a_live_master(monkeypatch, tmp_path, capsys):
 
 def fake_flaky_ssh(helper, monkeypatch, replies, master_up=True):
     """Remote calls answer from `replies` as (exit code, stdout); ssh -O check reports the master as up or down."""
-    def run(argv, input=None, text=True, check=True, stdout=None, stderr=None):
+    def run(argv, input=None, text=True, check=True, stdout=None, stderr=None, timeout=None):
         if "-O" in argv:
             return subprocess.CompletedProcess(argv, 0 if master_up else 255, stdout="", stderr="")
         rc, out = replies.pop(0)
@@ -275,3 +276,167 @@ def test_wait_rides_out_a_brief_ssh_hiccup(monkeypatch, capsys):
     out = capsys.readouterr().out
     assert "job 1545674: RUNNING" in out
     assert "ended: COMPLETED" in out
+
+
+def test_submit_live_sends_the_sec_name_on_stdin(capsys, monkeypatch):
+    helper = load_helper()
+    monkeypatch.setenv("SEC_USER_AGENT", "Jane Doe jane@example.com")
+    seen = {}
+    real_run = helper.Cluster._run
+
+    def spy(self, argv, **kw):
+        seen["stdin"] = kw.get("stdin")
+        return real_run(self, argv, **kw)
+
+    monkeypatch.setattr(helper.Cluster, "_run", spy)
+    helper.main(["--dry-run", "submit", "live", "--dates", "2026-10-28,2026-10-29", "--time", "4:00:00"])
+    out = capsys.readouterr().out
+    assert "jane@example.com" not in out
+    assert seen["stdin"] == "Jane Doe jane@example.com\n"
+    assert "read -r SEC_USER_AGENT" in out
+    assert "--time=4:00:00" in out and "slurm/live_a100.sbatch" in out
+    # The GPU nodes have no internet: the login node fetches each day first, and only then is the job queued.
+    fetch_28 = out.index("backfill --date 2026-10-28 --fetch-only")
+    fetch_29 = out.index("backfill --date 2026-10-29 --fetch-only")
+    assert fetch_28 < fetch_29 < out.index("sbatch --parsable")
+    assert "--fetch-only ) && " in out   # a failed fetch stops before sbatch
+
+
+def test_score_live_runs_on_the_login_node_with_the_sec_name(capsys, monkeypatch):
+    helper = load_helper()
+    monkeypatch.setenv("SEC_USER_AGENT", "Jane Doe jane@example.com")
+    seen = {}
+    real_run = helper.Cluster._run
+
+    def spy(self, argv, **kw):
+        seen["stdin"] = kw.get("stdin")
+        return real_run(self, argv, **kw)
+
+    monkeypatch.setattr(helper.Cluster, "_run", spy)
+    helper.main(["--dry-run", "score-live"])
+    out = capsys.readouterr().out
+    assert seen["stdin"] == "Jane Doe jane@example.com\n" and "jane@example.com" not in out
+    assert "sbatch" not in out and "results/live_a100 score" in out
+    assert "finsight.dashboard --live results/live_a100" in out and "SUMMARY.md" in out
+
+
+def test_score_live_needs_the_sec_name(monkeypatch):
+    helper = load_helper()
+    monkeypatch.delenv("SEC_USER_AGENT", raising=False)
+    monkeypatch.setattr(helper.Cluster, "_run",
+                        lambda self, argv, **kw: pytest.fail("should stop before connecting"))
+    with pytest.raises(SystemExit) as e:
+        helper.main(["score-live"])
+    assert "SEC_USER_AGENT" in str(e.value)
+
+
+@pytest.mark.parametrize("argv, msg", [
+    (["submit", "live", "--dates", "Oct 28"], "--dates"),
+    (["submit", "live", "--dates", "2026-10-28;rm -rf ~"], "--dates"),
+    (["submit", "demo", "--begin", "tomorrow; rm -rf ~"], "--begin"),
+    (["submit", "demo", "--time", "2h"], "--time"),
+])
+def test_submit_rejects_bad_options(argv, msg, monkeypatch):
+    helper = load_helper()
+    monkeypatch.setenv("SEC_USER_AGENT", "Jane Doe jane@example.com")
+    with pytest.raises(SystemExit) as e:
+        helper.main(["--dry-run", *argv])
+    assert msg in str(e.value)
+
+
+def test_submit_live_needs_the_sec_name(monkeypatch):
+    helper = load_helper()
+    monkeypatch.delenv("SEC_USER_AGENT", raising=False)
+    monkeypatch.setattr(helper.Cluster, "_run",
+                        lambda self, argv, **kw: pytest.fail("should stop before connecting"))
+    with pytest.raises(SystemExit) as e:
+        helper.main(["submit", "live"])
+    assert "SEC_USER_AGENT" in str(e.value)
+
+
+def test_submit_demo_works_without_the_sec_name(capsys, monkeypatch):
+    helper = load_helper()
+    monkeypatch.delenv("SEC_USER_AGENT", raising=False)
+    helper.main(["--dry-run", "submit", "demo"])
+    out = capsys.readouterr().out
+    assert "slurm/demo_a100.sbatch" in out and "SEC_USER_AGENT" not in out
+
+
+def test_demo_job_has_no_public_link():
+    text = (ROOT / "slurm/demo_a100.sbatch").read_text()
+    assert "--share" not in text.split("python app.py")[-1].split("app.py")[-1]
+    assert "--host 0.0.0.0" in text and "DEMO_VENV" in text
+
+
+def test_live_job_answers_offline_and_writes_where_fetch_looks():
+    helper = load_helper()
+    text = (ROOT / "slurm/live_a100.sbatch").read_text()
+    assert 'LIVE_DIR="results/live_a100"' in text and "--offline answer" in text
+    assert "SEC_USER_AGENT" not in text and "backfill" not in text   # nothing on the GPU node needs the internet
+    assert "results/live_a100/" in (ROOT / "scripts/rutgers.py").read_text()
+    assert helper.JOBS["live"] == "slurm/live_a100.sbatch"
+
+
+def test_tunnel_forwards_to_the_jobs_node(monkeypatch, capsys):
+    helper = load_helper()
+    calls = []
+
+    def fake_run(self, argv, **kw):
+        calls.append(argv)
+        if "squeue" in " ".join(argv):
+            return subprocess.CompletedProcess(argv, 0, stdout="__finsight_output__\nRUNNING rlab2\n", stderr="")
+        return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(helper.Cluster, "_run", fake_run)
+    helper.main(["--user", "abc123", "tunnel", "1550001"])
+    fwd = calls[-1]
+    assert fwd[:2] == ["ssh", "-o"] and "-O" in fwd and "forward" in fwd
+    assert "7860:rlab2:7860" in fwd and fwd[-1] == "abc123@ilab1.cs.rutgers.edu"
+    assert "http://localhost:7860" in capsys.readouterr().out
+
+
+def test_tunnel_explains_a_job_that_is_not_running(monkeypatch):
+    helper = load_helper()
+    monkeypatch.setattr(helper.Cluster, "_run", lambda self, argv, **kw: subprocess.CompletedProcess(
+        argv, 0, stdout="__finsight_output__\nPENDING (AssocGrpNodeLimit)\n", stderr=""))
+    with pytest.raises(SystemExit) as e:
+        helper.main(["tunnel", "1550001"])
+    assert "PENDING" in str(e.value)
+
+
+def test_connect_replaces_a_master_that_lost_the_cluster(monkeypatch, tmp_path, capsys):
+    """-O check passes (the local process runs) but commands fail: close it and log in again."""
+    helper = load_helper()
+    monkeypatch.setattr(helper, "CONTROL_PATH", str(tmp_path / "cm-finsight-%C"))
+    monkeypatch.setattr(helper.sys.stdin, "isatty", lambda: True)
+    probes, calls = [255, 0], []
+
+    def run(argv, input=None, text=True, check=True, stdout=None, stderr=None, timeout=None):
+        calls.append(argv)
+        if "-G" in argv:
+            return subprocess.CompletedProcess(argv, 0, stdout=f"controlpath {tmp_path}/cm-finsight-x\n", stderr="")
+        if argv[-1] == "true":
+            return subprocess.CompletedProcess(argv, probes.pop(0), stdout="", stderr="")
+        return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(helper.subprocess, "run", run)
+    helper.main(["--user", "abc123", "connect"])
+    out = capsys.readouterr().out
+    assert "Closed an earlier connection that had stopped working" in out
+    assert "Connected to abc123@ilab1.cs.rutgers.edu" in out
+    assert any("exit" in argv for argv in calls)
+    login = next(argv for argv in calls if "ControlMaster=yes" in argv)
+    assert "ServerAliveInterval=30" in login
+
+
+def test_a_hung_probe_counts_as_no_connection(monkeypatch):
+    helper = load_helper()
+
+    def run(argv, **kw):
+        if argv[-1] == "true":
+            raise subprocess.TimeoutExpired(argv, kw.get("timeout"))
+        return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(helper.subprocess, "run", run)
+    c = helper.Cluster("ilab1.cs.rutgers.edu", "abc123", None)
+    assert helper.master_alive(c) and not helper.master_alive(c, probe=True)

@@ -5,6 +5,12 @@
     python -m finsight.live poll --model-url ... --loop --interval 60       # keep watching
     python -m finsight.live backfill --date 2026-11-19 --model-url ...      # a past day, from EDGAR's daily index
     python -m finsight.live score                                           # check answers against filed XBRL
+
+On a machine whose GPU has no internet (the Rutgers cluster), split a backfill in two: fetch on a machine that
+has internet, then answer from the cache on the GPU, then score back on the machine with internet:
+
+    python -m finsight.live backfill --date 2026-10-28 --fetch-only         # login node: find and cache releases
+    python -m finsight.live --offline answer --model-url ...                # GPU node: answer what was fetched
     python -m finsight.dashboard                                            # build the public page
 
 Everything lands in plain files under live/ (one JSON object per line), so the log is easy to diff, commit and
@@ -308,10 +314,27 @@ class Watcher:
                 "answered": answered,
                 "still_pending": len(self.store.pending)}
 
-    def backfill(self, day: date) -> dict:
+    def prefetch(self) -> int:
+        """Download (and cache) the release text of every pending release, so a machine with no internet can
+        answer them later. Returns how many are cached; a failure is logged and left for the next try."""
+        fetched = 0
+        for acc, p in self.store.pending.items():
+            if p["url"] is None:
+                continue
+            try:
+                self.client.release_text(p["url"])
+                fetched += 1
+            except Exception as err:
+                self.log(f"{acc}: could not fetch the release yet ({type(err).__name__}: {err})")
+        return fetched
+
+    def backfill(self, day: date, answer: bool = True) -> dict:
         url = DAILY_INDEX_URL.format(year=day.year, qtr=(day.month - 1) // 3 + 1, ymd=day.strftime("%Y%m%d"))
         entries = parse_daily_index(self.client.get(url).decode("latin-1"))
         added = self.detect(entries, "backfill")
+        if not answer:
+            return {"index_8ks": len(entries), "new_releases": added, "fetched": self.prefetch(),
+                    "pending": len(self.store.pending)}
         return {"index_8ks": len(entries), "new_releases": added, "answered": self.answer_pending()}
 
 
@@ -412,8 +435,10 @@ def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--live-dir", default="live")
     ap.add_argument("--cache-dir", default="data/raw/sec")
+    ap.add_argument("--offline", action="store_true",
+                    help="use only filings already cached (for a GPU node with no internet); no SEC_USER_AGENT needed")
     sub = ap.add_subparsers(dest="cmd", required=True)
-    for name in ("poll", "backfill"):
+    for name in ("poll", "backfill", "answer"):
         p = sub.add_parser(name)
         p.add_argument("--model-url", default=None)
         p.add_argument("--model-name", default=os.environ.get("FINSIGHT_MODEL_NAME", "finsight"),
@@ -425,6 +450,9 @@ def main() -> None:
     sub.choices["poll"].add_argument("--interval", type=float, default=60, help="seconds between polls")
     sub.choices["poll"].add_argument("--max-hours", type=float, default=None)
     sub.choices["backfill"].add_argument("--date", required=True, help="YYYY-MM-DD, a day already past")
+    sub.choices["backfill"].add_argument("--fetch-only", action="store_true",
+                                         help="find and cache the day's releases without a model; answer them "
+                                              "later with `answer`")
     sub.add_parser("score")
     m = sub.add_parser("merge")
     m.add_argument("other", help="another live/ folder to merge into this one")
@@ -434,13 +462,17 @@ def main() -> None:
     if args.cmd == "merge":
         print(merge(store, Store(Path(args.other))))
         return
-    client = SECClient(Path(args.cache_dir))
+    client = SECClient(Path(args.cache_dir), offline=args.offline)
     if args.cmd == "score":
         print(score_all(client, store))
         return
-    watcher = Watcher(client, store, make_extract(args), args.model_name)
+    fetch_only = args.cmd == "backfill" and args.fetch_only
+    watcher = Watcher(client, store, None if fetch_only else make_extract(args), args.model_name)
     if args.cmd == "backfill":
-        print(watcher.backfill(date.fromisoformat(args.date)))
+        print(watcher.backfill(date.fromisoformat(args.date), answer=not fetch_only))
+        return
+    if args.cmd == "answer":
+        print({"answered": watcher.answer_pending(), "still_pending": len(store.pending)})
         return
     deadline = time.monotonic() + 3600 * args.max_hours if args.max_hours else None
     while True:

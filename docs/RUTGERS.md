@@ -100,6 +100,43 @@ next to the fine-tuned run, and `COMPARISON.md` there is rebuilt with all three;
 python scripts/rutgers.py submit compare --gpu a100:1             # base and RAG; --systems rag for RAG only
 ```
 
+### The demo, privately (notebook 4)
+
+The demo page runs on an A100 next to vLLM, and you open it on your laptop through the SSH connection you already
+have. Nothing is published: only your laptop can see it. Pasting a release works anywhere; sec.gov URLs also need
+`SEC_USER_AGENT` set on your Mac, which `submit` passes along on the connection's input, never on a command line.
+
+```bash
+python scripts/rutgers.py setup serve-env      # once (skip if serve-eval already ran)
+python scripts/rutgers.py setup demo-env       # once: a small gradio environment, kept apart from vLLM
+python scripts/rutgers.py submit demo          # prints the job number
+python scripts/rutgers.py logs JOBID           # wait for "Demo is up" (vLLM takes a few minutes to load)
+python scripts/rutgers.py tunnel JOBID         # then open http://localhost:7860
+python scripts/rutgers.py tunnel JOBID --stop  # when you're done; `cancel JOBID` ends the job (2 hours by default)
+```
+
+### Real releases from EDGAR (notebook 6)
+
+The GPU nodes have no internet, so the live run is split. `submit live` first finds every earnings 8-K filed on
+the past days you give, from EDGAR's daily index, and caches the releases on the login node (a few minutes). Then
+it queues an A100 job that serves the adapter and answers them, offline. When that job has finished, `score-live`
+goes back to the login node and scores each answer against the figures the company later filed in its 10-Q, so
+days a few weeks old give a score straight away. Companies whose earlier releases were in the training data are
+reported apart, in `results/live_a100/SUMMARY.md`; the live page is in `results/live_a100/site/`. `fetch` brings
+both back.
+
+```bash
+export SEC_USER_AGENT="Your Name your.email@example.com"   # the SEC asks every client for this
+python scripts/rutgers.py submit live                                    # 2026-10-28 and 2026-10-29
+python scripts/rutgers.py submit live --dates 2026-10-22,2026-10-23      # other past days
+python scripts/rutgers.py wait JOBID                                     # until the answers are in
+python scripts/rutgers.py score-live                                     # score them, build the page and summary
+python scripts/rutgers.py fetch
+```
+
+Watching new filings as they come in needs the model and the internet on one machine, which the cluster's GPU
+nodes don't give; notebook 6 does that on Colab.
+
 ## Without the helper (plain SSH)
 
 ```bash
@@ -140,6 +177,9 @@ Run step 2 (`connect`) yourself first, in your own terminal, so the password and
 - **`SSH failed` right after `connect` said "Connected", or `ControlSocket ... already exists`**: a connection
   file was left from an earlier session. `connect` now removes it and checks that the shared connection is up; if
   it still fails, run `disconnect`, then `rm -f ~/.ssh/cm-finsight-*`, then `connect`.
+- **`connect` says "Already connected" but the next command says `SSH failed`**: the laptop slept or changed
+  network and the old connection stopped working without closing. `connect` now tests it with a real command and
+  replaces it; with older code, run `disconnect`, then `rm -f ~/.ssh/cm-finsight-*`, then `connect`.
 - **`wait` says "Lost the connection to the cluster"**: the job is unaffected and keeps its place in the queue.
   You don't need `wait` running; `connect` and `status JOBID` whenever you like, and `fetch` once it says COMPLETED.
 - **A job sits in PENDING with `(AssocGrpNodeLimit)`**: your Slurm group already has all the nodes it may use at
@@ -155,6 +195,10 @@ Run step 2 (`connect`) yourself first, in your own terminal, so the password and
   `bash slurm/setup.sh env` on the login node.
 - **vLLM (serve-eval) fails to start with a CUDA or driver error**: the same mismatch in the vLLM venv; vLLM's
   install notes list builds for older CUDA versions.
+- **`tunnel` says it could not forward the port**: run `connect` again if the connection expired, or add
+  `--port 7861` if something on your laptop already uses 7860 (then open that port).
+- **The live job says no fetched releases are waiting**: run `submit live` again; it fetches them on the login node
+  before it queues the job.
 - **`OSError: ... offline mode`**: the model was not cached. Run `download` again, then `check`.
 - **Out of disk**: run `quota -vs` on the cluster. Set `FINSIGHT_ROOT` to `/freespace/local/$USER/finsight` or
   `/filer/tmp1/$USER/finsight` (no quota, not backed up). Then repeat `push`, `setup env` and `download`.

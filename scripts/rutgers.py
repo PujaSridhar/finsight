@@ -12,6 +12,9 @@ connection without prompting, which is what lets Claude Code drive the rest:
     python scripts/rutgers.py gpus                   # GPU type names, to check that a100 is the right one
     python scripts/rutgers.py submit train           # prints the job id
     python scripts/rutgers.py submit compare         # base and RAG baselines on the same 100 test releases
+    python scripts/rutgers.py submit demo            # the demo page on an A100; then `tunnel JOBID` to open it
+    python scripts/rutgers.py submit live            # answer real releases from EDGAR (SEC_USER_AGENT)
+    python scripts/rutgers.py score-live             # then score them against later filings
     python scripts/rutgers.py wait JOBID             # polls squeue until the job ends, then shows the log tail
     python scripts/rutgers.py fetch                  # adapter, summary, loss curve and eval results back to your laptop
 
@@ -40,7 +43,10 @@ PUSH_EXCLUDES = [".git/", "data/", "outputs/", "results/", "slurm-logs/", "logs/
                  ".venv/", "venv/", "__pycache__/", ".pytest_cache/", ".ipynb_checkpoints/", "*.pyc"]
 DATA_FILES = ("train.jsonl", "val.jsonl", "test_earnings.jsonl")
 JOBS = {"train": "slurm/train_a100.sbatch", "serve-eval": "slurm/serve_eval_a100.sbatch",
-        "compare": "slurm/compare_a100.sbatch"}
+        "compare": "slurm/compare_a100.sbatch", "demo": "slurm/demo_a100.sbatch", "live": "slurm/live_a100.sbatch"}
+DEMO_PORT = 7860
+DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+BEGIN_RE = re.compile(r"^(\d{4}-\d{2}-\d{2}(T\d{2}:\d{2}(:\d{2})?)?|now\+\d+(minutes|hours|days)?)$")
 COMPARE_SYSTEMS = ("base", "rag")
 OUTPUT_MARKER = "__finsight_output__"
 SLURM_STATES = {"PENDING", "RUNNING", "CONFIGURING", "COMPLETING", "COMPLETED", "FAILED", "CANCELLED", "TIMEOUT",
@@ -75,14 +81,18 @@ class Cluster:
         return ["ssh", *opts]
 
     def _run(self, argv: list[str], *, stdin: str | None = None, capture: bool = False,
-             check: bool = True, show: str | None = None, capture_stderr: bool = False) -> subprocess.CompletedProcess:
+             check: bool = True, show: str | None = None, capture_stderr: bool = False,
+             timeout: float | None = None) -> subprocess.CompletedProcess:
         if self.dry_run:
             print("+", show or " ".join(shlex.quote(a) for a in argv))
             return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+        kw = {"timeout": timeout} if timeout else {}
         try:
             return subprocess.run(argv, input=stdin, text=True, check=check,
                                   stdout=subprocess.PIPE if capture else None,
-                                  stderr=subprocess.PIPE if capture_stderr else None)
+                                  stderr=subprocess.PIPE if capture_stderr else None, **kw)
+        except subprocess.TimeoutExpired:
+            return subprocess.CompletedProcess(argv, 255, stdout="", stderr="timed out")
         except subprocess.CalledProcessError as e:
             if e.returncode == 255 and argv[0] == "ssh":
                 sys.exit("SSH failed. If the connection expired, run `python scripts/rutgers.py connect` again "
@@ -149,10 +159,22 @@ def _rsync_has_info() -> bool:
 
 
 # -- the shared connection ------------------------------------------------------------------------------
-def master_alive(c: Cluster) -> bool:
-    """True when `connect` left a working master connection that other commands can reuse."""
+def master_alive(c: Cluster, probe: bool = False) -> bool:
+    """True when `connect` left a master connection that other commands can reuse.
+
+    `ssh -O check` only asks whether the local master process is running. After the laptop sleeps or changes
+    network, that process can outlive its link to the cluster: the check passes and every command fails.
+    probe=True also runs a no-op on the cluster through it, with a time limit, to catch that."""
     out = c._run(["ssh", "-o", f"ControlPath={CONTROL_PATH}", "-O", "check", c.target],
                  capture=True, capture_stderr=True, check=False)
+    if out.returncode != 0 or not probe:
+        return out.returncode == 0
+    return master_alive_probe(c)
+
+
+def master_alive_probe(c: Cluster) -> bool:
+    """Run a no-op on the cluster through the master, with a time limit."""
+    out = c._run([*c.ssh_cmd(), c.target, "true"], capture=True, capture_stderr=True, check=False, timeout=30)
     return out.returncode == 0
 
 
@@ -190,17 +212,24 @@ def cmd_connect(c: Cluster, args) -> None:
                  "and Duo approval, which only you should answer.")
     Path(CONTROL_PATH).parent.mkdir(mode=0o700, exist_ok=True)
     if not c.dry_run:
-        if master_alive(c):
+        running = master_alive(c)
+        if running and master_alive_probe(c):
             print(f"Already connected to {c.target}; other commands run without a password.")
             return
+        if running:
+            # Running but cut off from the cluster (the laptop slept or changed network): close it first.
+            c._run(["ssh", "-o", f"ControlPath={CONTROL_PATH}", "-O", "exit", c.target],
+                   capture=True, capture_stderr=True, check=False)
+            print("Closed an earlier connection that had stopped working.")
         for sock in clear_stale_socket(c):
             print(f"Removed a stale connection file from an earlier session: {sock}")
+    # ServerAlive: if the link to the cluster dies, the master exits within about two minutes instead of lingering.
     argv = [*c.ssh_cmd(interactive=True), "-o", "ControlMaster=yes", "-o", f"ControlPersist={args.hours}h",
-            "-fN", c.target]
+            "-o", "ServerAliveInterval=30", "-o", "ServerAliveCountMax=4", "-fN", c.target]
     c._run(argv)
     if c.dry_run:
         return
-    if not master_alive(c):
+    if not master_alive(c, probe=True):
         sys.exit("Logged in, but the shared connection did not start, so other commands would fail.\n"
                  "Run `python scripts/rutgers.py disconnect`, then `rm -f ~/.ssh/cm-finsight-*`, then connect again.")
     print(f"Connected to {c.target}; the connection stays open for {args.hours} hours. "
@@ -261,8 +290,35 @@ def parse_job_id(stdout: str) -> int | None:
     return None
 
 
+def sec_user_agent(required: bool, dry_run: bool) -> str:
+    """Your name and email for the SEC, from this terminal. They travel on stdin, like HF_TOKEN, so they never sit
+    on a command line or in a file on the cluster."""
+    ua = os.environ.get("SEC_USER_AGENT", "").strip()
+    if required and not ua and not dry_run:
+        sys.exit('SEC_USER_AGENT is not set in this terminal. The SEC asks every client for a name and email:\n'
+                 '  export SEC_USER_AGENT="Your Name your.email@example.com"\nthen run this again.')
+    return ua
+
+
+READ_UA = "IFS= read -r SEC_USER_AGENT; export SEC_USER_AGENT; "
+LIVE_DIR = "results/live_a100"
+LOGIN_PY = 'source slurm/env.sh && source "$TRAIN_VENV/bin/activate" && '
+
+
 def cmd_submit(c: Cluster, args) -> None:
-    env = []
+    env, sbatch_opts, stdin, read_ua, before = [], [], None, "", ""
+    if args.begin:
+        if not BEGIN_RE.match(args.begin):
+            sys.exit(f"--begin takes a cluster-time date or time like 2026-12-03T06:00 or now+2hours; got {args.begin!r}")
+        sbatch_opts.append(f"--begin={args.begin}")
+    if args.time:
+        if not re.match(r"^[0-9:-]+$", args.time):
+            sys.exit(f"--time takes a Slurm time limit like 3:00:00; got {args.time!r}")
+        sbatch_opts.append(f"--time={args.time}")
+    if args.job in ("demo", "live"):
+        ua = sec_user_agent(required=args.job == "live", dry_run=c.dry_run)
+        if ua:
+            stdin, read_ua = ua + "\n", READ_UA
     if args.job == "train":
         env.append(f"CONFIG={shlex.quote(args.config)}")
         env.append(f"RUN_EVAL={0 if args.no_eval else 1}")
@@ -274,19 +330,61 @@ def cmd_submit(c: Cluster, args) -> None:
         env.append(f"SYSTEMS={shlex.quote(' '.join(systems))}")
     else:
         env.append(f"ADAPTER={shlex.quote(args.adapter)}")
-    script = c.in_repo(f"mkdir -p slurm-logs && {' '.join(env)} sbatch --parsable -G {shlex.quote(args.gpu)} "
-                       f"{JOBS[args.job]}")
-    out = c.remote(script, capture=True, check=False)
+    if args.job == "live":
+        # The GPU nodes have no internet, so the login node finds and caches the releases first; the job only
+        # answers them. A fetch that fails stops here, before anything is queued.
+        dates = [d.strip() for d in args.dates.split(",") if d.strip()]
+        if not dates or not all(DATE_RE.match(d) for d in dates):
+            sys.exit(f"--dates takes past days like 2026-10-28,2026-10-29; got {args.dates!r}")
+        fetch = " && ".join(f"python -m finsight.live --live-dir {LIVE_DIR} backfill --date {d} --fetch-only"
+                            for d in dates)
+        before = f"( {LOGIN_PY}{fetch} ) && "
+        if not c.dry_run:
+            print(f"Finding the earnings releases filed on {', '.join(dates)} (on the login node, a few minutes)...")
+    opts = "".join(f"{o} " for o in sbatch_opts)
+    script = c.in_repo(f"mkdir -p slurm-logs && {read_ua}{before}{' '.join(env)} sbatch --parsable {opts}"
+                       f"-G {shlex.quote(args.gpu)} {JOBS[args.job]}")
+    out = c.remote(script, capture=True, check=False, stdin=stdin)
     if not c.dry_run:
         job_id = parse_job_id(out.stdout)
+        if args.job == "live":  # what the login node found, without the job id line
+            for line in out.stdout.strip().splitlines():
+                if not re.fullmatch(r"\s*\d+(;\S+)?\s*", line):
+                    print(line)
         if out.returncode != 0 or job_id is None:
             # sbatch's own error is already on screen (stderr is not captured); show what came back on stdout too.
-            if out.stdout.strip():
+            if out.stdout.strip() and args.job != "live":
                 print(out.stdout.strip())
             sys.exit(f"sbatch did not submit the {args.job} job (exit code {out.returncode}); see the error above.")
         print(f"submitted {args.job} as job {job_id}")
+        if args.job == "demo":
+            print(f"  once the log says 'Demo is up':  python scripts/rutgers.py tunnel {job_id}")
+            print(f"  log:       python scripts/rutgers.py logs {job_id}")
+            print(f"  stop it:   python scripts/rutgers.py cancel {job_id}")
+            return
         print(f"  watch it:  python scripts/rutgers.py wait {job_id}")
         print(f"  log:       python scripts/rutgers.py logs {job_id}")
+        if args.job == "live":
+            print("  once it has finished:  python scripts/rutgers.py score-live, then python scripts/rutgers.py fetch")
+
+
+def cmd_score_live(c: Cluster, args) -> None:
+    """Score the live job's answers on the login node, which can reach the SEC, and build the page and summary."""
+    ua = sec_user_agent(required=True, dry_run=c.dry_run)
+    script = c.in_repo(
+        f"{READ_UA}{LOGIN_PY}"
+        f"python -m finsight.live --live-dir {LIVE_DIR} score && "
+        f"python -m finsight.dashboard --live {LIVE_DIR} --out {LIVE_DIR}/site && "
+        f"python scripts/live_summary.py {LIVE_DIR} --train data/earnings/train.jsonl data/earnings/val.jsonl"
+        f" | tee {LIVE_DIR}/SUMMARY.md")
+    out = c.remote(script, capture=True, check=False, stdin=(ua + "\n") if ua else None)
+    if c.dry_run:
+        return
+    if out.stdout.strip():
+        print(out.stdout.strip())
+    if out.returncode != 0:
+        sys.exit(f"scoring stopped (exit code {out.returncode}); see the error above.")
+    print("Scored. Copy everything to this Mac with:  python scripts/rutgers.py fetch")
 
 
 def cmd_status(c: Cluster, args) -> None:
@@ -372,6 +470,32 @@ def cmd_cancel(c: Cluster, args) -> None:
     c.remote(f"scancel {int(args.job_id)}")
 
 
+def cmd_tunnel(c: Cluster, args) -> None:
+    """Forward localhost:PORT on this laptop to the demo job's node, over the connection `connect` opened."""
+    port = int(args.port)
+    if c.dry_run:
+        node = "NODE"
+    else:
+        out = c.remote(f"squeue -h -j {int(args.job_id)} -o '%T %N'", capture=True, check=False, quiet=True)
+        fields = out.stdout.split()
+        if len(fields) < 2 or fields[0] != "RUNNING":
+            state = fields[0] if fields else "not in the queue (it has ended)"
+            sys.exit(f"Job {args.job_id} is {state}, so there is nothing to open yet. "
+                     f"Check it with: python scripts/rutgers.py status {args.job_id}")
+        node = fields[1]
+    spec = f"{port}:{node}:{port}"
+    if args.stop:
+        c._run(["ssh", "-o", f"ControlPath={CONTROL_PATH}", "-O", "cancel", "-L", spec, c.target], check=False)
+        print(f"Stopped forwarding localhost:{port}.")
+        return
+    r = c._run(["ssh", "-o", f"ControlPath={CONTROL_PATH}", "-O", "forward", "-L", spec, c.target], check=False)
+    if r.returncode != 0:
+        sys.exit("Could not forward the port. If the connection expired, run `python scripts/rutgers.py connect` "
+                 f"again; if localhost:{port} is taken on this laptop, add --port with another number.")
+    print(f"Open http://localhost:{port} in your browser (job {args.job_id} on {node}). "
+          f"Only this laptop can see it. Stop with: python scripts/rutgers.py tunnel {args.job_id} --stop")
+
+
 def cmd_fetch(c: Cluster, args) -> None:
     run = args.run.strip("/")
     local = REPO / run
@@ -381,7 +505,8 @@ def cmd_fetch(c: Cluster, args) -> None:
     c.rsync(f"{c.target}:{c.repo}/{run}/", f"{local}/", extra)
     # Results the jobs write; any that a job didn't produce are skipped.
     for rel in ("results/compare_a100/", "results/loss_curve_earnings_a100.png", "results/ci_baseline_a100.json",
-                "results/ci_sample_a100.jsonl", "results/latency_vllm_a100.json", "slurm-logs/"):
+                "results/ci_sample_a100.jsonl", "results/latency_vllm_a100.json", "results/live_a100/",
+                "slurm-logs/"):
         dst = REPO / rel
         (dst if rel.endswith("/") else dst.parent).mkdir(parents=True, exist_ok=True)
         c.rsync(f"{c.target}:{c.repo}/{rel}", f"{dst}/" if rel.endswith("/") else str(dst), check=False)
@@ -414,7 +539,7 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--data", help="local folder with train.jsonl, val.jsonl, test_earnings.jsonl")
     p.set_defaults(fn=cmd_push)
     p = sub.add_parser("setup", help="create environments on the login node")
-    p.add_argument("what", choices=["env", "serve-env", "check"])
+    p.add_argument("what", choices=["env", "serve-env", "demo-env", "check"])
     p.set_defaults(fn=cmd_setup)
     sub.add_parser("download", help="cache Mistral-7B on the cluster (HF_TOKEN from your env)").set_defaults(
         fn=cmd_download)
@@ -427,7 +552,18 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--adapter", default="outputs/finsight-earnings-a100/final")
     p.add_argument("--systems", default="base,rag",
                    help="compare job only: base and/or rag, comma-separated (default both)")
+    p.add_argument("--dates", default="2026-10-28,2026-10-29",
+                   help="live job only: past days, comma-separated (default two late-October days)")
+    p.add_argument("--begin", default=None, help="start no earlier than this cluster time, e.g. 2026-12-03T06:00")
+    p.add_argument("--time", default=None, help="job time limit, e.g. 4:00:00 (the job script sets a default)")
     p.set_defaults(fn=cmd_submit)
+    sub.add_parser("score-live", help="score the live job's answers on the login node (SEC_USER_AGENT)").set_defaults(
+        fn=cmd_score_live)
+    p = sub.add_parser("tunnel", help="open a running demo job on this laptop at http://localhost:7860")
+    p.add_argument("job_id", type=int)
+    p.add_argument("--port", default=DEMO_PORT, type=int)
+    p.add_argument("--stop", action="store_true", help="stop forwarding")
+    p.set_defaults(fn=cmd_tunnel)
     p = sub.add_parser("status", help="squeue / sacct")
     p.add_argument("job_id", nargs="?", type=int, help="the number submit printed")
     p.set_defaults(fn=cmd_status)

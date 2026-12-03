@@ -3,6 +3,8 @@
 import json
 from datetime import date, datetime, timedelta, timezone
 
+import pytest
+
 from test_earnings import FACTS, INDEX_HTML, RELEASE_HTML
 
 from finsight import dashboard, live
@@ -212,3 +214,51 @@ def test_dashboard_computes_and_renders_from_the_log(tmp_path):
 def test_dashboard_handles_an_empty_log():
     stats = dashboard.compute([], [])
     assert stats["counts"]["answered"] == 0 and "No releases yet." in dashboard.render(stats)
+
+
+def test_live_summary_keeps_training_companies_apart(tmp_path):
+    import importlib.util
+    from pathlib import Path
+
+    spec = importlib.util.spec_from_file_location(
+        "live_summary", Path(__file__).resolve().parents[1] / "scripts" / "live_summary.py")
+    summary = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(summary)
+
+    w, store, _ = watcher(tmp_path)
+    w.backfill(date(2024, 10, 24))                      # ACME CORP, cik 1
+    live.score_all(FakeClient(), store, today=date(2024, 11, 5), log=lambda *a: None)
+    train = tmp_path / "train.jsonl"
+    train.write_text(json.dumps({"cik": 1}) + "\n")
+    text = summary.summarize(tmp_path / "live", [train])
+    assert "| Not in training | 0 | 0 |" in text
+    assert "| In training (earlier releases) | 1 | 1 | 100% |" in text
+    text = summary.summarize(tmp_path / "live", [tmp_path / "missing.jsonl"])
+    assert "| Not in training | 1 | 1 | 100% |" in text
+
+
+def test_backfill_can_fetch_on_one_machine_and_answer_offline_on_another(tmp_path):
+    from finsight.edgar import OfflineCacheMiss, SECClient
+
+    # Login node: find the day's releases and cache their text, with no model.
+    w, store, _ = watcher(tmp_path, extract=lambda text: pytest.fail("no model while fetching"))
+    fetched = []
+    w.client.release_text = lambda url: fetched.append(url) or "text"
+    out = w.backfill(date(2024, 10, 24), answer=False)
+    assert out == {"index_8ks": 1, "new_releases": 1, "fetched": 1, "pending": 1}
+    assert fetched and store.releases == []
+
+    # GPU node: answers what is pending; the release text comes from the cache (FakeClient), not the internet.
+    w.extract = lambda text: {"fields": ANSWER, "valid_json": True, "model_ms": 700.0, "excerpt_chars": 10}
+    w.client = FakeClient()
+    assert w.answer_pending() == 1 and store.pending == {} and store.releases[0]["mode"] == "backfill"
+
+    # An offline client reads only the cache and needs no SEC name.
+    client = SECClient(tmp_path / "cache", user_agent="", offline=True)
+    url = "https://www.sec.gov/Archives/edgar/data/1/x/ex991.htm"
+    with pytest.raises(OfflineCacheMiss):
+        client.get(url)
+    path = client._cache_path(url)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(b"<p>cached</p>")
+    assert client.get(url) == b"<p>cached</p>"
