@@ -125,6 +125,35 @@ numbers can't be tuned after the fact. The log is plain JSON lines on the `live-
 Run it free on busy earnings days in Colab (notebook 6), or around the clock with the scheduled GitHub job and a
 pay-per-second GPU endpoint; [docs/LIVE.md](docs/LIVE.md) has both, with what each costs.
 
+### First run: every earnings release filed on 28 and 29 October 2026
+
+On the Rutgers A100, the model answered every earnings 8-K filed on those two days: 516 releases, none of them
+in the dataset, about 1 s each (p50 0.96 s, p95 1.04 s, vLLM). The answers were logged first and scored later
+against the figures each company filed in its 10-Q. Full log: [results/live_a100](results/live_a100/)
+([summary](results/live_a100/SUMMARY.md)).
+
+| Companies | Scored | All 4 fields right | All 4 right, where the filed figures appear in the release |
+|---|---|---|---|
+| Never seen in training | 386 | 59% | **90%** (n=240) |
+| Earlier releases were in training | 13 | 85% | 91% (n=11) |
+
+The last column is the like-for-like number: the test set keeps only releases whose filed figures appear in the
+text, and there the model held up on releases it had never seen (90%, about ±4 points, against 94% on the test
+set). For the other 148 releases the 10-Q figure is not printed in the release (a bank's "revenue", an insurer's
+total, a figure restated between release and 10-Q), so a miss there is as often the answer key as the model.
+Another 113 releases are still waiting for their 10-Q and 4 had no release document.
+
+Among the like-for-like misses the main trap moved: 23 wrong fields took the year-ago quarter, against 2 on the
+test set, then 11 other, 9 scale, 3 year-to-date and 2 wrong period.
+
+**A failure the test set could not show.** 22 of the 516 answers (4%) contain 1234, the example number in the
+instruction, mostly as a revenue of 1,234,000,000. Nearly all are banks, insurers, REITs and utilities, whose
+releases have no single total-revenue line. The dataset keeps a release only if all four figures can be labeled,
+so the model never saw a correct `null` during training; when a figure is missing it copies the example
+instead. None of these 22 is in the like-for-like column, so they don't flatter or hurt it. The fix is in the
+data, not the prompt: add releases with a field that is legitimately absent, labeled `null`, and take the
+example number out of the instruction.
+
 ## What's interesting about it
 
 - **Free, verified labels.** Each release is labeled with the figures the company later filed in XBRL (the first
