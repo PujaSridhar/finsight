@@ -1,33 +1,28 @@
 #!/bin/bash -l
-# Notebook 06 on one A100: vLLM serves the adapter and the live watcher answers real earnings releases from SEC
-# EDGAR, then scores the answers against the figures the companies later filed and builds the live page.
-#   MODE=backfill (default): past days from EDGAR's daily index, DATES="2026-10-28 2026-10-29". Days a few weeks
-#     old can be scored at once, because the companies' 10-Qs are already filed.
-#   MODE=poll: watch the latest filings every 30 s for HOURS hours (busiest 6-9 am and 4-6 pm Eastern on weekdays).
-# Submit with: python scripts/rutgers.py submit live --dates ... (or --mode poll --hours 3 --begin 2026-12-03T06:00)
-# Needs SEC_USER_AGENT (your name and email, which the SEC asks every client for; submit passes it from your Mac)
-# and internet on the GPU node, which the job checks first. Writes everything to results/live_a100/.
+# Notebook 06 on one A100: vLLM serves the adapter and answers real earnings releases from SEC EDGAR.
+# The GPU nodes have no internet, so the work is split three ways (scripts/rutgers.py runs the other two parts):
+#   1. login node: find the earnings releases filed on past days and cache them (submit live does this first)
+#   2. this job:   answer every cached release, offline, and write the answers to results/live_a100/
+#   3. login node: score the answers against the figures the companies later filed (score-live), then fetch
+# Submit with: python scripts/rutgers.py submit live --dates 2026-10-28,2026-10-29
 #SBATCH --job-name=finsight-live
 #SBATCH --output=slurm-logs/%x-%j.out
 #SBATCH --mem=48g
-#SBATCH --time=08:00:00
+#SBATCH --time=02:00:00
 set -euo pipefail
 source slurm/env.sh
 source "$SERVE_VENV/bin/activate"
 export HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 PYTHONUNBUFFERED=1
 ADAPTER="${ADAPTER:-outputs/finsight-earnings-a100/final}"
-MODE="${MODE:-backfill}"
-DATES="${DATES:-2026-10-28 2026-10-29}"
-HOURS="${HOURS:-3}"
 PORT="${PORT:-8000}"
 LIVE_DIR="results/live_a100"
 
-[ -n "${SEC_USER_AGENT:-}" ] || { echo "SEC_USER_AGENT is not set: export it on your Mac and submit again."; exit 1; }
-if ! curl -sf -o /dev/null --max-time 30 -A "$SEC_USER_AGENT" "$(python -c 'from finsight.edgar import CURRENT_FEED_URL; print(CURRENT_FEED_URL)')"; then
-  echo "This GPU node ($(hostname)) cannot reach www.sec.gov, so the live run can't fetch releases here."
+waiting=$(python -c "from finsight.live import Store; print(len(Store('$LIVE_DIR').pending))")
+if [ "$waiting" = 0 ]; then
+  echo "No fetched releases are waiting in $LIVE_DIR. Run 'python scripts/rutgers.py submit live' again; it fetches them first."
   exit 2
 fi
-echo "sec.gov is reachable from $(hostname)"
+echo "$waiting releases fetched on the login node are waiting to be answered"
 nvidia-smi --query-gpu=name,memory.total --format=csv
 
 PORT="$PORT" bash scripts/serve_vllm.sh "$ADAPTER" > "slurm-logs/vllm-$SLURM_JOB_ID.log" 2>&1 &
@@ -40,14 +35,5 @@ for _ in $(seq 120); do
 done
 curl -sf "http://localhost:$PORT/health" > /dev/null || { echo "vLLM did not start in 20 minutes"; exit 1; }
 
-live() { python -m finsight.live --live-dir "$LIVE_DIR" "$@"; }
-if [ "$MODE" = poll ]; then
-  live poll --model-url "http://localhost:$PORT" --loop --interval 30 --max-hours "$HOURS"
-else
-  for d in $DATES; do echo "== $d"; live backfill --date "$d" --model-url "http://localhost:$PORT"; done
-fi
-live score
-python -m finsight.dashboard --live "$LIVE_DIR" --out "$LIVE_DIR/site"
-python scripts/live_summary.py "$LIVE_DIR" --train data/earnings/train.jsonl data/earnings/val.jsonl \
-  | tee "$LIVE_DIR/SUMMARY.md"
-echo "done: live $MODE with $ADAPTER"
+python -m finsight.live --live-dir "$LIVE_DIR" --offline answer --model-url "http://localhost:$PORT"
+echo "done: answered with $ADAPTER. Next, on your Mac: python3 scripts/rutgers.py score-live"

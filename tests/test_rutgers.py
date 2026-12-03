@@ -294,22 +294,45 @@ def test_submit_live_sends_the_sec_name_on_stdin(capsys, monkeypatch):
     assert "jane@example.com" not in out
     assert seen["stdin"] == "Jane Doe jane@example.com\n"
     assert "read -r SEC_USER_AGENT" in out
-    assert "MODE=backfill" in out and "2026-10-28 2026-10-29" in out
     assert "--time=4:00:00" in out and "slurm/live_a100.sbatch" in out
+    # The GPU nodes have no internet: the login node fetches each day first, and only then is the job queued.
+    fetch_28 = out.index("backfill --date 2026-10-28 --fetch-only")
+    fetch_29 = out.index("backfill --date 2026-10-29 --fetch-only")
+    assert fetch_28 < fetch_29 < out.index("sbatch --parsable")
+    assert "--fetch-only ) && " in out   # a failed fetch stops before sbatch
 
 
-def test_submit_live_poll_can_start_later(capsys, monkeypatch):
+def test_score_live_runs_on_the_login_node_with_the_sec_name(capsys, monkeypatch):
     helper = load_helper()
     monkeypatch.setenv("SEC_USER_AGENT", "Jane Doe jane@example.com")
-    helper.main(["--dry-run", "submit", "live", "--mode", "poll", "--hours", "2.5", "--begin", "2026-12-03T06:00"])
+    seen = {}
+    real_run = helper.Cluster._run
+
+    def spy(self, argv, **kw):
+        seen["stdin"] = kw.get("stdin")
+        return real_run(self, argv, **kw)
+
+    monkeypatch.setattr(helper.Cluster, "_run", spy)
+    helper.main(["--dry-run", "score-live"])
     out = capsys.readouterr().out
-    assert "MODE=poll" in out and "HOURS=2.5" in out and "--begin=2026-12-03T06:00" in out
+    assert seen["stdin"] == "Jane Doe jane@example.com\n" and "jane@example.com" not in out
+    assert "sbatch" not in out and "results/live_a100 score" in out
+    assert "finsight.dashboard --live results/live_a100" in out and "SUMMARY.md" in out
+
+
+def test_score_live_needs_the_sec_name(monkeypatch):
+    helper = load_helper()
+    monkeypatch.delenv("SEC_USER_AGENT", raising=False)
+    monkeypatch.setattr(helper.Cluster, "_run",
+                        lambda self, argv, **kw: pytest.fail("should stop before connecting"))
+    with pytest.raises(SystemExit) as e:
+        helper.main(["score-live"])
+    assert "SEC_USER_AGENT" in str(e.value)
 
 
 @pytest.mark.parametrize("argv, msg", [
     (["submit", "live", "--dates", "Oct 28"], "--dates"),
-    (["submit", "live", "--mode", "watch"], "--mode"),
-    (["submit", "live", "--mode", "poll", "--hours", "three"], "--hours"),
+    (["submit", "live", "--dates", "2026-10-28;rm -rf ~"], "--dates"),
     (["submit", "demo", "--begin", "tomorrow; rm -rf ~"], "--begin"),
     (["submit", "demo", "--time", "2h"], "--time"),
 ])
@@ -345,10 +368,11 @@ def test_demo_job_has_no_public_link():
     assert "--host 0.0.0.0" in text and "DEMO_VENV" in text
 
 
-def test_live_job_checks_sec_access_and_writes_where_fetch_looks():
+def test_live_job_answers_offline_and_writes_where_fetch_looks():
     helper = load_helper()
     text = (ROOT / "slurm/live_a100.sbatch").read_text()
-    assert 'LIVE_DIR="results/live_a100"' in text and "cannot reach www.sec.gov" in text
+    assert 'LIVE_DIR="results/live_a100"' in text and "--offline answer" in text
+    assert "SEC_USER_AGENT" not in text and "backfill" not in text   # nothing on the GPU node needs the internet
     assert "results/live_a100/" in (ROOT / "scripts/rutgers.py").read_text()
     assert helper.JOBS["live"] == "slurm/live_a100.sbatch"
 

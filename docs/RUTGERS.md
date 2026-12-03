@@ -117,19 +117,25 @@ python scripts/rutgers.py tunnel JOBID --stop  # when you're done; `cancel JOBID
 
 ### Real releases from EDGAR (notebook 6)
 
-`submit live` serves the adapter and runs the live watcher on the GPU node. By default it backfills past days
-from EDGAR's daily index: every earnings 8-K filed those days is answered, then scored against the figures the
-companies later filed in their 10-Qs, so days a few weeks old give a score straight away. Companies whose earlier
-releases were in the training data are reported apart, in `results/live_a100/SUMMARY.md`; the live page is in
-`results/live_a100/site/`. `fetch` brings both back. The job first checks that the GPU node can reach
-www.sec.gov and stops with a clear message if it can't.
+The GPU nodes have no internet, so the live run is split. `submit live` first finds every earnings 8-K filed on
+the past days you give, from EDGAR's daily index, and caches the releases on the login node (a few minutes). Then
+it queues an A100 job that serves the adapter and answers them, offline. When that job has finished, `score-live`
+goes back to the login node and scores each answer against the figures the company later filed in its 10-Q, so
+days a few weeks old give a score straight away. Companies whose earlier releases were in the training data are
+reported apart, in `results/live_a100/SUMMARY.md`; the live page is in `results/live_a100/site/`. `fetch` brings
+both back.
 
 ```bash
 export SEC_USER_AGENT="Your Name your.email@example.com"   # the SEC asks every client for this
-python scripts/rutgers.py submit live                                    # backfill 2026-10-28 and 2026-10-29
+python scripts/rutgers.py submit live                                    # 2026-10-28 and 2026-10-29
 python scripts/rutgers.py submit live --dates 2026-10-22,2026-10-23      # other past days
-python scripts/rutgers.py submit live --mode poll --hours 3 --begin 2026-12-03T06:00   # watch live (cluster time)
+python scripts/rutgers.py wait JOBID                                     # until the answers are in
+python scripts/rutgers.py score-live                                     # score them, build the page and summary
+python scripts/rutgers.py fetch
 ```
+
+Watching new filings as they come in needs the model and the internet on one machine, which the cluster's GPU
+nodes don't give; notebook 6 does that on Colab.
 
 ## Without the helper (plain SSH)
 
@@ -191,8 +197,8 @@ Run step 2 (`connect`) yourself first, in your own terminal, so the password and
   install notes list builds for older CUDA versions.
 - **`tunnel` says it could not forward the port**: run `connect` again if the connection expired, or add
   `--port 7861` if something on your laptop already uses 7860 (then open that port).
-- **The live job says the GPU node cannot reach www.sec.gov**: GPU nodes may have no internet. Nothing ran. The
-  watcher itself needs no GPU, so it would have to run on the login node against a running job's vLLM instead.
+- **The live job says no fetched releases are waiting**: run `submit live` again; it fetches them on the login node
+  before it queues the job.
 - **`OSError: ... offline mode`**: the model was not cached. Run `download` again, then `check`.
 - **Out of disk**: run `quota -vs` on the cluster. Set `FINSIGHT_ROOT` to `/freespace/local/$USER/finsight` or
   `/filer/tmp1/$USER/finsight` (no quota, not backed up). Then repeat `push`, `setup env` and `download`.

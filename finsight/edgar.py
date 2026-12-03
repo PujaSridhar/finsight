@@ -31,11 +31,18 @@ DAILY_INDEX_URL = "https://www.sec.gov/Archives/edgar/daily-index/{year}/QTR{qtr
 SEC_HOSTS = ("www.sec.gov", "sec.gov", "data.sec.gov")
 
 
+class OfflineCacheMiss(LookupError):
+    """An offline client was asked for something that was not fetched beforehand."""
+
+
 class SECClient:
     def __init__(self, cache_dir: Path = Path("data/raw/sec"), user_agent: str | None = None,
-                 max_per_second: float = 8.0):
+                 max_per_second: float = 8.0, offline: bool = False):
+        # offline=True reads only what an earlier, online run cached: for a machine with no internet, such as a
+        # cluster GPU node, after a login node fetched the filings (python -m finsight.live backfill --fetch-only).
+        self.offline = offline
         self.user_agent = user_agent or os.environ.get("SEC_USER_AGENT", "").strip()
-        if not self.user_agent or "@" not in self.user_agent:
+        if not offline and (not self.user_agent or "@" not in self.user_agent):
             raise SystemExit('Set SEC_USER_AGENT to your name and email first, e.g.\n'
                              '  export SEC_USER_AGENT="Your Name your.email@example.com"\n'
                              "The SEC requires it of every client (it is sent only to sec.gov).")
@@ -56,6 +63,8 @@ class SECClient:
         path = self._cache_path(url)
         if cache and path.exists():
             return path.read_bytes()
+        if self.offline:
+            raise OfflineCacheMiss(f"not fetched beforehand (offline): {url}")
         for attempt in range(retries):
             wait = self.min_interval - (time.monotonic() - self._last)
             if wait > 0:
