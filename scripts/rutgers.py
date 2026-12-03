@@ -100,7 +100,7 @@ class Cluster:
             raise
 
     def remote(self, script: str, *, stdin: str | None = None, capture: bool = False,
-               check: bool = True, quiet: bool = False) -> subprocess.CompletedProcess:
+               check: bool = True, quiet: bool = False, timeout: float | None = None) -> subprocess.CompletedProcess:
         """Run a bash script on the login node, with FINSIGHT_ROOT set and the profile loaded.
 
         The iLab login profile prints a system-info banner on every login shell. With capture=True, stdout holds
@@ -111,7 +111,7 @@ class Cluster:
         full = f'export FINSIGHT_ROOT="{root}"; {marker}{script}'
         argv = [*self.ssh_cmd(), self.target, "bash -lc " + shlex.quote(full)]
         out = self._run(argv, stdin=stdin, capture=capture, check=check, capture_stderr=quiet,
-                        show=f"ssh {self.target} {shlex.quote(full)}")
+                        show=f"ssh {self.target} {shlex.quote(full)}", timeout=timeout)
         if capture and out.stdout is not None:
             out.stdout = strip_banner(out.stdout)
         return out
@@ -404,6 +404,9 @@ def cmd_score_live(c: Cluster, args) -> None:
 
 
 BUILD_NULL_LOG = "slurm-logs/finsight-build-null.out"
+# Matches the build's own python process (its command line starts with python), not the login shell that
+# started it or checks on it, whose command line only contains this text further along.
+BUILD_NULL_RUNNING = """pgrep -u "$(id -u)" -f '^python[0-9.]* (-u )?-m finsight[.]earnings --null-revenue' >/dev/null"""
 
 
 def cmd_build_null(c: Cluster, args) -> None:
@@ -411,22 +414,32 @@ def cmd_build_null(c: Cluster, args) -> None:
     data plus releases from companies that file no total revenue. It runs in the background, so a dropped
     connection doesn't stop it; --log shows how far it got."""
     if args.log:
-        c.show(c.in_repo(f'if [ -f {BUILD_NULL_LOG} ]; then tail -n {int(args.lines)} {BUILD_NULL_LOG}; '
+        c.show(c.in_repo(f'if {BUILD_NULL_RUNNING}; then echo "build-null: still running"; '
+                         f'else echo "build-null: not running"; fi; '
+                         f'if [ -f {BUILD_NULL_LOG} ]; then tail -n {int(args.lines)} {BUILD_NULL_LOG}; '
                          f'else echo "not started yet: run build-null first"; fi'))
         return
     if not DATE_RE.match(args.until):
         sys.exit(f"--until takes a day like 2026-09-30; got {args.until!r}")
     ua = sec_user_agent(required=True, dry_run=c.dry_run)
-    cmd = (f"python -m finsight.earnings --null-revenue --base data/earnings --out data/earnings_v2 "
+    # -u: print progress as it happens, so --log shows how far it got rather than nothing until the end.
+    cmd = (f"python -u -m finsight.earnings --null-revenue --base data/earnings --out data/earnings_v2 "
            f"--companies {int(args.companies)} --until {args.until} --per-company {int(args.per_company)}")
-    script = c.in_repo(f"mkdir -p slurm-logs && {READ_UA}{LOGIN_PY}"
-                       f"nohup {cmd} > {BUILD_NULL_LOG} 2>&1 < /dev/null & echo started")
-    c.remote(script, capture=True, check=False, stdin=(ua + "\n") if ua else None)
-    if not c.dry_run:
-        print("Building data/earnings_v2 on the login node (about 15 to 30 minutes; it keeps going if the "
-              "connection drops).")
-        print("  progress:  python scripts/rutgers.py build-null --log")
-        print("  done when the log ends with the stats, including null_revenue_examples")
+    # A build already running would be writing the same files: leave it alone and say so.
+    # setsid detaches the build from this ssh session, and the time limit means this command returns either way.
+    script = c.in_repo(f"mkdir -p slurm-logs && if {BUILD_NULL_RUNNING}; then echo already-running; exit 0; fi; "
+                       f"{READ_UA}{LOGIN_PY}"
+                       f"setsid nohup {cmd} > {BUILD_NULL_LOG} 2>&1 < /dev/null & echo started")
+    out = c.remote(script, capture=True, check=False, stdin=(ua + "\n") if ua else None, timeout=60)
+    if c.dry_run:
+        return
+    if "already-running" in (out.stdout or ""):
+        print("A build is already running on the login node; this one was not started.\n"
+              "  progress:  python scripts/rutgers.py build-null --log")
+        return
+    print("Building data/earnings_v2 on the login node in the background; it keeps going if the connection drops.")
+    print("  progress:  python scripts/rutgers.py build-null --log")
+    print("  done when it says \"not running\" and the log ends with the stats, including null_revenue_examples")
 
 
 def cmd_status(c: Cluster, args) -> None:

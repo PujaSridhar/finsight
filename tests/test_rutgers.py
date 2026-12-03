@@ -471,10 +471,13 @@ def test_build_null_runs_in_the_background_on_the_login_node(capsys, monkeypatch
     helper.main(["--dry-run", "build-null"])
     out = capsys.readouterr().out
     assert seen["stdin"] == "Jane Doe jane@example.com\n" and "jane@example.com" not in out
-    assert "nohup python -m finsight.earnings --null-revenue --base data/earnings --out data/earnings_v2" in out
+    assert "setsid nohup python -u -m finsight.earnings --null-revenue --base data/earnings --out data/earnings_v2" in out
     assert "--until 2026-09-30" in out and "sbatch" not in out
+    # a build that is already running is left alone, not started twice
+    assert out.index("already-running") < out.index("setsid nohup")
     helper.main(["--dry-run", "build-null", "--log"])
-    assert "finsight-build-null.out" in capsys.readouterr().out
+    out = capsys.readouterr().out
+    assert "finsight-build-null.out" in out and "still running" in out
     with pytest.raises(SystemExit):
         helper.main(["--dry-run", "build-null", "--until", "soon"])
 
@@ -489,3 +492,28 @@ def test_v2_training_evaluates_both_adapters_on_the_bank_releases():
     assert cfg["data_dir"] == "data/earnings_v2" and cfg["eval_out_dir"] == "results/compare_v2"
     job = (ROOT / "slurm/train_a100.sbatch").read_text()
     assert '--data-dir "$data_dir" --out-dir "$eval_dir"' in job and "--sets earnings_null" in job
+
+
+def test_build_null_running_check_finds_the_build_but_not_the_shell_that_asks(tmp_path):
+    """The check runs inside a login shell whose own command line contains the build command; it must not match."""
+    import shutil
+    import subprocess
+    import sys
+    import time
+
+    helper = load_helper()
+    if not shutil.which("pgrep") or not shutil.which("bash"):
+        pytest.skip("needs pgrep")
+    check = helper.BUILD_NULL_RUNNING
+    script = f"if {check}; then echo yes; else echo no; fi  # python -u -m finsight.earnings --null-revenue"
+    assert subprocess.run(["bash", "-c", script], capture_output=True, text=True).stdout.strip() == "no"
+    (tmp_path / "finsight").mkdir()
+    (tmp_path / "finsight" / "__init__.py").write_text("")
+    (tmp_path / "finsight" / "earnings.py").write_text("import time\ntime.sleep(5)\n")
+    proc = subprocess.Popen(["python", "-u", "-m", "finsight.earnings", "--null-revenue"],
+                            executable=sys.executable, cwd=tmp_path)
+    try:
+        time.sleep(0.3)
+        assert subprocess.run(["bash", "-c", script], capture_output=True, text=True).stdout.strip() == "yes"
+    finally:
+        proc.kill()
