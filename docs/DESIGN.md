@@ -1,7 +1,7 @@
 # FinSight design doc
 
-Status: research prototype. Every number in the results section of the README comes from running the code in this
-repo; nothing here is a measurement until those runs exist.
+Status: research prototype. Every number in the README comes from running the code in this repo, on the Rutgers
+A100 and a Colab T4; the files behind each are under `results/`.
 
 ## 1. Problem
 
@@ -152,6 +152,7 @@ endpoint for that reason.
 | Small test set gives noisy numbers | Report n and the ±5-point sampling error; compare systems on the same releases |
 | The excerpt is cut to 6,000 characters (~2,650 tokens) to fit the T4's 3,072-token training length, so figures reported only later in a release are out of view | Such releases are dropped at build time and counted in `stats.json`; on a 24 GB+ GPU raise `max_seq_len` and `--max-chars` together |
 | Survivorship and coverage bias: big US companies, Q1-Q3 overrepresented (Q4 is usually only in the 10-K's annual figures), banks mostly excluded (no standard revenue tag) | Stated as a limit; the universe size is a flag |
+| A model that never saw a missing field makes one up. The first live run found 22 of 516 answers copying the instruction's example number as revenue, nearly all banks, insurers, REITs and utilities | v2 data adds releases from companies with no total revenue, labeled `null`, plus a separate test set of them; the instruction has no example number |
 | Release formats drift over time | Monitoring of null-field and invalid-JSON rates; retraining loop in PRODUCTION.md |
 | Overstating a prototype | No invented numbers; this doc and the README say what was and was not measured |
 | SEC access rules | Client identifies itself with the user's own `SEC_USER_AGENT`, stays under 10 requests/second, caches |
@@ -163,6 +164,8 @@ endpoint for that reason.
 2. Same-company retrieval for the RAG baseline (the previous quarter's release and its answer), which is what a
    real deployment would have.
 3. Live evaluation (built: [LIVE.md](LIVE.md)): answer new releases as they are filed and score them when the
-   10-Q arrives, which turns the one-off test set into a running measurement.
+   10-Q arrives, which turns the one-off test set into a running measurement. First run (all 516 releases filed
+   on 28 and 29 October 2026, on the A100): 90% fully right where the filed figures appear in the release
+   (n=240), 59% on all 386 scored, about 1 s each; details in the README.
 4. Latency under load: throughput and p95 with many releases at once through vLLM, which is the real case on a
    busy earnings morning.
