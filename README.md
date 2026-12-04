@@ -12,9 +12,9 @@ release and return them as JSON:
 > at 94% fully right. The same adapter took 4.1 s in 4-bit `transformers` on the A100 and about 30 s on a free T4.
 
 The question this project answers with measurements, not claims: **is a fine-tuned small model worth it compared
-with prompting a base model, adding retrieval, or calling a large hosted model**, on accuracy, cost per release
-and latency? The labels needed to train and test it are free: weeks after each release, the company files the
-same figures in machine-readable XBRL, which the SEC publishes.
+with prompting the base model or adding retrieval**, on accuracy, prompt size and latency? The labels needed to
+train and test it are free: weeks after each release, the company files the same figures in machine-readable XBRL,
+which the SEC publishes.
 
 [Design doc](docs/DESIGN.md) · [Production path](docs/PRODUCTION.md) · [Live run](docs/LIVE.md)
 
@@ -41,7 +41,6 @@ Held-out earnings releases from companies never seen in training, the same instr
 | **FinSight (QLoRA, A100 run)** | A100 | **94%** | **100%** | **94%** | **97%** | **100%** | 2,752 | 4.09 s\* | 4.85 s\* |
 | **FinSight, A100 run, served with vLLM** | A100 | **94%**† | **100%** | **94%** | **96%** | **100%** | same | **1.00 s** | **1.05 s** |
 | **FinSight v2 (adds banks, A100 run)** | A100 | **97%** | **99%** | **97%** | **99%** | **100%** | ‡ | ‡ | ‡ |
-| Large hosted model (Claude) | | _not yet run_ | | | | | | | |
 
 Fine-tuning took the share of releases with every field right from 12% to 89% on a free T4, and the longer A100
 run took it to 94%. Retrieval is the strong alternative: showing the base model the two most similar training
@@ -140,10 +139,6 @@ are all net income. On the original test set v2 is no worse, and the 3-point gai
 Files: [results/compare_v2](results/compare_v2/COMPARISON.md), and the first model on the bank set in
 [results/compare_a100](results/compare_a100/COMPARISON.md).
 
-### Still to run
-
-- **Hosted model.** Optional; needs an `ANTHROPIC_API_KEY`.
-
 ![Training and validation loss, T4 run](results/loss_curve_earnings.png)
 
 ## Live: answering releases as they are filed
@@ -218,9 +213,9 @@ number. In 5 the figure is in the text and v2 should have found it; those are it
   current quarter and lead with adjusted EPS; the labels include those distractor values, so the evaluation can
   say which trap a model fell into.
 - **No leakage.** Train, validation and test are split by company, and the build asserts it.
-- **Honest baselines.** Retrieval-augmented prompting is the strongest no-training alternative, and a large hosted
-  model is the strongest alternative overall. If fine-tuning doesn't beat the first on accuracy and the second on
-  cost and speed, the table will show it.
+- **Honest baselines.** Retrieval-augmented prompting is the strongest no-training alternative, so it sits in the
+  table next to the base model on the same releases. `compare.py` can also score a large hosted model, given an
+  API key.
 - **Live, self-scoring evaluation.** New releases are answered as they are filed and scored weeks later against
   the company's own XBRL, so accuracy keeps being measured on data the model has never seen.
 - **A production path.** vLLM serving (FP8 weights plus the LoRA adapter) behind a small API with request logging,
