@@ -151,8 +151,8 @@ endpoint for that reason.
 | Leakage between train and test | Company-level split, asserted at build time |
 | Small test set gives noisy numbers | Report n and the ±5-point sampling error; compare systems on the same releases |
 | The excerpt is cut to 6,000 characters (~2,650 tokens) to fit the T4's 3,072-token training length, so figures reported only later in a release are out of view | Such releases are dropped at build time and counted in `stats.json`; on a 24 GB+ GPU raise `max_seq_len` and `--max-chars` together |
-| Survivorship and coverage bias: big US companies, Q1-Q3 overrepresented (Q4 is usually only in the 10-K's annual figures), banks mostly excluded (no standard revenue tag) | Stated as a limit; the universe size is a flag |
-| A model that never saw a missing field makes one up. The first live run found 22 of 516 answers copying the instruction's example number as revenue, nearly all banks, insurers, REITs and utilities | v2 data adds releases from companies with no total revenue, labeled `null`, plus a separate test set of them; the instruction has no example number |
+| Survivorship and coverage bias: big US companies, Q1-Q3 overrepresented (Q4 is usually only in the 10-K's annual figures), banks mostly excluded from the first dataset (no standard revenue tag) | Stated as a limit; the universe size is a flag; v2 adds banks with revenue `null` |
+| A model that never saw a missing field makes one up. The first live run found 22 of 516 answers copying the instruction's example number as revenue, nearly all banks, insurers, REITs and utilities | v2 data adds 588 releases from companies with no total revenue, labeled `null`, plus a separate test set of 97 from 21 other companies; the instruction has no example number. Result: 95% on that test set (first model 0%) and no 1234 in a live rerun of the same 516 releases. New risk: v2 answers `null` on some companies that do report revenue; on 5 of 442 scored live releases the figure was in the text |
 | Release formats drift over time | Monitoring of null-field and invalid-JSON rates; retraining loop in PRODUCTION.md |
 | Overstating a prototype | No invented numbers; this doc and the README say what was and was not measured |
 | SEC access rules | Client identifies itself with the user's own `SEC_USER_AGENT`, stays under 10 requests/second, caches |
@@ -166,6 +166,9 @@ endpoint for that reason.
 3. Live evaluation (built: [LIVE.md](LIVE.md)): answer new releases as they are filed and score them when the
    10-Q arrives, which turns the one-off test set into a running measurement. First run (all 516 releases filed
    on 28 and 29 October 2026, on the A100): 90% fully right where the filed figures appear in the release
-   (n=240), 59% on all 386 scored, about 1 s each; details in the README.
+   (n=240), 59% on all 386 scored, about 1 s each; details in the README. v2 on the same releases: 91% where the
+   figures appear (n=244, first model 88% scored the same way), and 79% on banks, where the first model got none.
+5. Over-nulling: v2 sometimes answers `null` for a company that does report revenue. Add releases from
+   companies like those (refiners, utilities, freight brokers) to training and measure the `null` rate on them.
 4. Latency under load: throughput and p95 with many releases at once through vLLM, which is the real case on a
    busy earnings morning.
