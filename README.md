@@ -40,6 +40,7 @@ Held-out earnings releases from companies never seen in training, the same instr
 | Base + 2 retrieved examples (RAG) | A100 | 68% | 88% | 74% | 96% | 99% | 8,277 | 2.42 s | 2.66 s |
 | **FinSight (QLoRA, A100 run)** | A100 | **94%** | **100%** | **94%** | **97%** | **100%** | 2,752 | 4.09 s\* | 4.85 s\* |
 | **FinSight, A100 run, served with vLLM** | A100 | **94%**† | **100%** | **94%** | **96%** | **100%** | same | **1.00 s** | **1.05 s** |
+| **FinSight v2 (adds banks, A100 run)** | A100 | **97%** | **99%** | **97%** | **99%** | **100%** | ‡ | ‡ | ‡ |
 | Large hosted model (Claude) | | _not yet run_ | | | | | | | |
 
 Fine-tuning took the share of releases with every field right from 12% to 89% on a free T4, and the longer A100
@@ -57,6 +58,10 @@ path ([scripts/serve_vllm.sh](scripts/serve_vllm.sh): FP8 weights plus the LoRA 
 
 † vLLM row: the eval gate's 50 fixed test releases, so ±7 points; 100% of its answers were valid JSON.
 
+‡ v2 was timed and its tokens counted together with its bank test releases, so those figures aren't comparable
+with the rows above (about 2,760 tokens in per release); served with vLLM in the live run it took the same 0.96 s per release as the first model.
+v2 is described [below](#v2-banks-and-answering-null).
+
 **Why the wrong answers are wrong.** The comparison labels every wrong field by the trap it fell into:
 
 | | Wrong fields (of 400) | Main cause |
@@ -65,6 +70,7 @@ path ([scripts/serve_vllm.sh](scripts/serve_vllm.sh): FP8 weights plus the LoRA 
 | RAG (A100) | 43 | Other: 30 wrong numbers that match none of the known traps; then 10 year-to-date, 1 likely non-GAAP, 1 wrong period, 1 wrong sign |
 | FinSight (T4 run) | 26 | Year-to-date: 22 answers took the year-to-date total instead of the quarter; then 2 year-ago quarter, 1 units, 1 other |
 | FinSight (A100 run) | 9 | Year-to-date: 6; then 2 year-ago quarter, 1 other |
+| FinSight v2 (A100) | 5 | 2 year-to-date, 2 year-ago quarter, 1 other |
 
 The base model mostly knows *which* number to read but not its scale. Two worked examples in the prompt fix the
 scale (no RAG answer was off by a unit), but not the harder reading mistakes. The fine-tuned model has learned the scale
@@ -106,6 +112,34 @@ instead of 1, releases up to 4,096 tokens instead of 3,072, and the checkpoint w
 
 ![Training and validation loss, A100 run](results/loss_curve_earnings_a100.png)
 
+### v2: banks, and answering null
+
+The first live run showed a gap the test set couldn't: the model never saw a release without a total revenue
+line, so on banks it made one up (see [the live section](#first-run-every-earnings-release-filed-on-28-and-29-october-2026)).
+v2 fixes it in the data. Config: [`configs/earnings_v2_a100.yaml`](configs/earnings_v2_a100.yaml); dataset build:
+`python scripts/rutgers.py build-null` ([docs/RUTGERS.md](docs/RUTGERS.md)).
+
+- Data: the 984 training releases plus 588 releases from 129 financial companies that report no total revenue
+  (banks, mostly), labeled `revenue: null` with net income and EPS as usual, filed by 30 September 2026 so the live
+  days stay out. Split by company like the rest: 25 such releases from 5 companies go to validation and 97 from
+  21 other companies form a separate bank test set. The instruction no longer contains an example number.
+- Training: 1,572 releases, 3 passes, 297 optimizer steps, 145 min on the A100; validation loss 0.0049 for the
+  kept checkpoint ([loss curve](results/loss_curve_earnings_v2.png)).
+
+| Test set (companies never seen in training) | First model (A100 run) | v2 |
+|---|---|---|
+| Original 100 test releases, all 4 right | 94% | **97%** |
+| 97 bank releases, all 4 right | 0% | **95%** |
+| 97 bank releases, revenue correctly null | 0 of 97 | **97 of 97** |
+
+On the bank releases the first model gave a revenue every time. With the example number gone from the
+instruction it no longer wrote 1234, but it picked some other figure instead, so removing the example alone
+doesn't fix it; training on correct `null` answers does. (The first model was given v2's instruction here,
+which it wasn't trained on; on the original 100 releases it is shown with its own.) v2's 5 misses on the bank set
+are all net income. On the original test set v2 is no worse, and the 3-point gain is within the ±5-point noise.
+Files: [results/compare_v2](results/compare_v2/COMPARISON.md), and the first model on the bank set in
+[results/compare_a100](results/compare_a100/COMPARISON.md).
+
 ### Still to run
 
 - **Hosted model.** Optional; needs an `ANTHROPIC_API_KEY`.
@@ -113,8 +147,6 @@ instead of 1, releases up to 4,096 tokens instead of 3,072, and the checkpoint w
 ![Training and validation loss, T4 run](results/loss_curve_earnings.png)
 
 ## Live: answering releases as they are filed
-
-> **TODO (after the first live runs):** link the public page here.
 
 The test set is the past. The live run watches SEC EDGAR for new earnings releases, answers each one within
 seconds to minutes of filing, and writes the answer down with its timestamp. Weeks later, when the company files
@@ -131,6 +163,9 @@ On the Rutgers A100, the model answered every earnings 8-K filed on those two da
 in the dataset, about 1 s each (p50 0.96 s, p95 1.04 s, vLLM). The answers were logged first and scored later
 against the figures each company filed in its 10-Q. Full log: [results/live_a100](results/live_a100/)
 ([summary](results/live_a100/SUMMARY.md)).
+
+The numbers below were scored on 3 December. The linked summary was scored again on 4 December, with more
+10-Qs filed and v2's training companies counted as "in training"; that rescoring is the before column further down.
 
 | Companies | Scored | All 4 fields right | All 4 right, where the filed figures appear in the release |
 |---|---|---|---|
@@ -153,6 +188,26 @@ so the model never saw a correct `null` during training; when a figure is missin
 instead. None of these 22 is in the like-for-like column, so they don't flatter or hurt it. The fix is in the
 data, not the prompt: add releases with a field that is legitimately absent, labeled `null`, and take the
 example number out of the instruction.
+
+**The fix, measured on the same two days.** v2 (above) answered the same 516 releases again
+([log](results/live_a100_v2/), [summary](results/live_a100_v2/SUMMARY.md)). By then more 10-Qs had been filed, so
+both models are scored on the same 442 releases:
+
+| | First model | v2 |
+|---|---|---|
+| Answers containing the placeholder 1234 | 22 | **0** |
+| Bank releases (no total revenue, 43 scored): revenue left null | 0 of 43 | **43 of 43** |
+| Same bank releases, all 4 right | 0% | **79%** |
+| New companies, filed figures in the release (n=244), all 4 right | 88% | **91%** |
+| Valid JSON | 511 of 512 | 508 of 512 |
+| Model time per release (vLLM, A100) | 0.96 s | 0.96 s |
+
+The 88% is lower than the 90% above because more of the first model's answers could be scored by then. Some of
+the 43 bank releases come from companies whose earlier releases were in v2's training data, so the clean measure
+on unseen banks is the 95% on the held-out bank set. v2 also learned a new habit: on 42 other scored releases
+whose 10-Q does report a revenue, it answered `null`. In 37 of them that figure is not printed in the text the
+model reads, and the first model got only 4 of the 42 right (13 were 1234), so an honest `null` replaced a wrong
+number. In 5 the figure is in the text and v2 should have found it; those are its new errors.
 
 ## What's interesting about it
 
@@ -272,8 +327,9 @@ tests/           unit tests; models are replaced by stand-ins, so they run on a 
 - A research prototype, not a trading system: no market-data integration, and nothing it outputs is advice.
 - Four fields. Adjusted EPS and guidance are what traders watch most, but XBRL doesn't label them; that is the
   next step in the design doc.
-- Coverage leans to large US companies and to the first three quarters of the fiscal year, and mostly excludes
-  banks and insurers.
+- Coverage leans to large US companies and to the first three quarters of the fiscal year. Banks and similar
+  companies with no total revenue line are in v2's data with revenue `null`; insurers and others whose 10-Q revenue
+  isn't printed in the release still can't be labeled.
 - A few hundred test releases give a few points of sampling error; compare systems on the same releases.
 - The model reads a 6,000-character excerpt (opening plus income statement) because a free T4 trains on at most
   3,072 tokens. Releases whose figures appear only past that cut are dropped at build time

@@ -30,7 +30,10 @@ def _earnings() -> Task:
     from . import earnings as e
 
     return Task(
-        name="earnings", data_dir="data/earnings", test_sets={"earnings": "test_earnings.jsonl"},
+        # test_null.jsonl: releases from companies that file no total revenue (data/earnings_v2 only; elsewhere
+        # the file is absent and the set is skipped)
+        name="earnings", data_dir="data/earnings",
+        test_sets={"earnings": "test_earnings.jsonl", "earnings_null": "test_null.jsonl"},
         messages=lambda ex: e.build_messages(ex["text"]),
         target=lambda ex: ex["target"],
         score=e.score, aggregate=e.aggregate,

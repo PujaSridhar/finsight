@@ -15,7 +15,7 @@ source "$SERVE_VENV/bin/activate"
 export HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 PYTHONUNBUFFERED=1
 ADAPTER="${ADAPTER:-outputs/finsight-earnings-a100/final}"
 PORT="${PORT:-8000}"
-LIVE_DIR="results/live_a100"
+LIVE_DIR="${LIVE_DIR:-results/live_a100}"
 
 waiting=$(python -c "from finsight.live import Store; print(len(Store('$LIVE_DIR').pending))")
 if [ "$waiting" = 0 ]; then

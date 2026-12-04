@@ -235,6 +235,11 @@ def test_live_summary_keeps_training_companies_apart(tmp_path):
     assert "| In training (earlier releases) | 1 | 1 | 100% |" in text
     text = summary.summarize(tmp_path / "live", [tmp_path / "missing.jsonl"])
     assert "| Not in training | 1 | 1 | 100% |" in text
+    assert "no total revenue (most banks): none scored yet" in text
+    bank = {"status": "scored", "label": {"revenue": None}, "revenue_error": "should_be_null", "all_correct": False}
+    ok = {"status": "scored", "label": {"revenue": None}, "revenue_error": "correct", "all_correct": True}
+    line = summary.banks_line([bank, ok, ok, ok])
+    assert "4 scored; revenue correctly left null in 75%, made up in 1; all four right 75%" in line
 
 
 def test_backfill_can_fetch_on_one_machine_and_answer_offline_on_another(tmp_path):
@@ -262,3 +267,16 @@ def test_backfill_can_fetch_on_one_machine_and_answer_offline_on_another(tmp_pat
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_bytes(b"<p>cached</p>")
     assert client.get(url) == b"<p>cached</p>"
+
+
+def test_a_banks_release_is_scored_with_a_null_revenue():
+    from test_earnings import BANK_FACTS, BANK_HTML
+
+    rec = {"accession": "0000000009-24-000001", "filed": "2024-10-20", "cik": 9,
+           "fields": {"period_end": "2024-09-30", "revenue": 1234000000, "net_income": 21500000, "eps_diluted": 1.12}}
+    text = html_to_text(BANK_HTML)
+    s = live.score_release(rec, BANK_FACTS, text, date(2024, 12, 1))
+    assert s["status"] == "scored" and s["verified_in_text"] and not s["all_correct"]
+    assert s["revenue_error"] == "should_be_null" and s["net_income"] and s["eps_diluted"]
+    rec["fields"]["revenue"] = None
+    assert live.score_release(rec, BANK_FACTS, text, date(2024, 12, 1))["all_correct"]

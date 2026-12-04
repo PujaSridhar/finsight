@@ -344,7 +344,7 @@ class Watcher:
 def score_release(rec: dict, companyfacts: dict, text: str | None, today: date) -> dict | None:
     """Final score for one answered release, or None if its figures may still be on the way."""
     age = (today - date.fromisoformat(rec["filed"])).days
-    label, distractors, reason = earnings.label_for_release(companyfacts, rec["filed"]) if companyfacts else \
+    label, distractors, reason = earnings.label_any(companyfacts, rec["filed"]) if companyfacts else \
         (None, {}, "no_xbrl")
     if label is None:
         if age < MAX_SCORE_AGE_DAYS:

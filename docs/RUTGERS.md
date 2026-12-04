@@ -137,6 +137,27 @@ python scripts/rutgers.py fetch
 Watching new filings as they come in needs the model and the internet on one machine, which the cluster's GPU
 nodes don't give; notebook 6 does that on Colab.
 
+### v2: banks, and answering null (configs/earnings_v2_a100.yaml)
+
+The first live run found the model making up a revenue for banks, whose income statement has no total revenue
+line: the v1 data had no such releases, so it never learned to answer null. `build-null` adds a few releases each
+from those companies (largest 1,500 companies by market value, finance SIC codes, filed by 2026-09-30 so the live
+days stay out) to a copy of the data in `data/earnings_v2`; the v1 test file is copied unchanged. Training then
+evaluates v2 on the same 100 test releases plus the new bank test releases, and v1 on the bank releases too.
+
+```bash
+export SEC_USER_AGENT="Your Name your.email@example.com"
+python scripts/rutgers.py build-null                 # login node, in the background, 15 to 30 minutes
+python scripts/rutgers.py build-null --log           # until it prints the stats
+python scripts/rutgers.py submit train --config configs/earnings_v2_a100.yaml
+python scripts/rutgers.py wait JOBID                 # about 1.5 to 2 hours
+python scripts/rutgers.py submit live --live-dir results/live_a100_v2 --adapter outputs/finsight-earnings-v2/final
+python scripts/rutgers.py wait JOBID
+python scripts/rutgers.py score-live --live-dir results/live_a100_v2
+python scripts/rutgers.py score-live                 # v1's log again: its bank answers can be scored now
+python scripts/rutgers.py fetch --run outputs/finsight-earnings-v2
+```
+
 ## Without the helper (plain SSH)
 
 ```bash

@@ -13,8 +13,10 @@ weeks later: XBRL companyfacts ──▶ live.py score ──▶ scores.jsonl: r
                                      └──▶ finsight/dashboard.py ──▶ public page (GitHub Pages)
 ```
 
-None of this was run against the live SEC site or a served model while it was being built (both were out of
-reach); it is tested on recorded feed, index and XBRL fixtures, so the first live run may need a small fix.
+The backfill path has run end to end against the SEC site and a vLLM-served model on the Rutgers A100: every
+earnings 8-K filed on 28 and 29 October 2026, 516 in all, each release answered in about 1 s and scored against
+the 10-Qs (results in the README and `results/live_a100/`). Watching new filings as they arrive (`poll`) is tested
+on recorded feed, index and XBRL fixtures but has not run against the live SEC site yet.
 
 ## What gets measured
 

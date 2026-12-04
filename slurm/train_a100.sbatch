@@ -15,7 +15,11 @@ export PYTHONUNBUFFERED=1
 
 CONFIG="${CONFIG:-configs/earnings_a100.yaml}"
 RUN_EVAL="${RUN_EVAL:-1}"
-out_dir="$(python -c "import yaml,sys; print(yaml.safe_load(open(sys.argv[1]))['output_dir'])" "$CONFIG")"
+cfg() { python -c "import yaml,sys; print(yaml.safe_load(open(sys.argv[1])).get(sys.argv[2]) or sys.argv[3])" "$CONFIG" "$@"; }
+out_dir="$(cfg output_dir '')"
+data_dir="$(cfg data_dir data/earnings)"
+eval_dir="$(cfg eval_out_dir results/compare_a100)"
+before="$(cfg compare_with_adapter '')"
 
 echo "job $SLURM_JOB_ID on $(hostname), config $CONFIG"
 nvidia-smi --query-gpu=name,memory.total,driver_version --format=csv
@@ -34,7 +38,13 @@ if compgen -G "$out_dir/checkpoint-*" > /dev/null; then resume="--resume"; echo 
 python -m finsight.train --config "$CONFIG" $resume
 
 if [ "$RUN_EVAL" = "1" ]; then
-  # Same 100 test releases and scoring as notebook 03. Latency here is A100 latency, not comparable with T4 rows.
-  python -m finsight.compare --system finetuned --adapter "$out_dir/final" --out-dir results/compare_a100
+  # Same 100 test releases and scoring as notebook 03 (plus the bank releases in a v2 data dir). Latency here is
+  # A100 latency, not comparable with T4 rows.
+  python -m finsight.compare --system finetuned --adapter "$out_dir/final" --data-dir "$data_dir" --out-dir "$eval_dir"
+  if [ -n "$before" ] && [ -d "$before" ]; then
+    # The earlier adapter on the same new test releases, for a before/after (its other results stay as they were).
+    python -m finsight.compare --system finetuned --adapter "$before" --data-dir "$data_dir" --sets earnings_null \
+      --out-dir results/compare_a100
+  fi
 fi
 echo "done: adapter in $out_dir/final"

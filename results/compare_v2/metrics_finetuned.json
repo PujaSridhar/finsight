@@ -1,0 +1,40 @@
+{
+  "earnings": {
+    "n": 100,
+    "accuracy": 0.97,
+    "valid_json": 1.0,
+    "format_ok": 1.0,
+    "period_end": 1.0,
+    "revenue": 0.99,
+    "net_income": 0.97,
+    "eps_diluted": 0.99,
+    "errors": {
+      "prior_year_quarter": 2,
+      "year_to_date": 2,
+      "other": 1
+    }
+  },
+  "earnings_null": {
+    "n": 97,
+    "accuracy": 0.9484536082474226,
+    "valid_json": 1.0,
+    "format_ok": 1.0,
+    "period_end": 1.0,
+    "revenue": 1.0,
+    "net_income": 0.9484536082474226,
+    "eps_diluted": 1.0,
+    "errors": {
+      "other": 5
+    }
+  },
+  "_cost_latency": {
+    "n": 197,
+    "errors": 0,
+    "mean_input_tokens": 2759.741116751269,
+    "mean_output_tokens": 58.84263959390863,
+    "mean_latency_s": 3.544237317143925,
+    "p50_latency_s": 3.5842347180005163,
+    "p95_latency_s": 4.018180142855272,
+    "model": "mistralai/Mistral-7B-Instruct-v0.3 + FinSight adapter"
+  }
+}

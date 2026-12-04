@@ -182,3 +182,90 @@ def test_training_stops_when_most_examples_are_too_long():
 def test_default_excerpt_is_short_enough():
     text = "Acme reports results\n" + "x" * 50_000 + "\nCondensed Consolidated Statements of Operations\n" + "1,234 " * 5000
     assert len(edgar.release_excerpt(text)) <= edgar.EXCERPT_CHARS
+
+
+# A bank: net income and EPS in XBRL, no total-revenue tag at all.
+BANK_FACTS = {"facts": {"us-gaap": {
+    "InterestAndDividendIncomeOperating": {"units": {"USD": [fact("2024-07-01", "2024-09-30", 90_000_000, "2024-11-05")]}},
+    "NetIncomeLoss": {"units": {"USD": [
+        fact("2023-07-01", "2023-09-30", 18_000_000, "2023-11-05"),
+        fact("2024-07-01", "2024-09-30", 21_500_000, "2024-11-05"),
+        fact("2024-01-01", "2024-09-30", 60_000_000, "2024-11-05")]}},
+    "EarningsPerShareDiluted": {"units": {"USD/shares": [fact("2024-07-01", "2024-09-30", 1.12, "2024-11-05")]}},
+}}}
+BANK_HTML = """<p>FIRST EXAMPLE BANCORP REPORTS THIRD QUARTER 2024 EARNINGS</p>
+<table><tr><td>(in thousands, except per share)</td><td>Sep 30, 2024</td><td>Sep 30, 2023</td></tr>
+<tr><td>Total interest income</td><td>$</td><td>90,000</td><td>$</td><td>81,000</td></tr>
+<tr><td>Net income</td><td>$</td><td>21,500</td><td>$</td><td>18,000</td></tr>
+<tr><td>Diluted earnings per share</td><td>$</td><td>1.12</td><td>$</td><td>0.95</td></tr></table>"""
+
+
+def test_a_bank_gets_a_null_revenue_label_only_from_the_null_labeler():
+    assert e.label_for_release(BANK_FACTS, "2024-10-20")[2] == "no_quarter"   # v1 data skipped banks
+    label, distractors, why = e.label_null_revenue(BANK_FACTS, "2024-10-20")
+    assert why == "ok" and label == {"period_end": "2024-09-30", "revenue": None, "net_income": 21_500_000,
+                                     "eps_diluted": 1.12}
+    assert distractors["net_income"] == {"prior_year_quarter": 18_000_000, "year_to_date": 60_000_000}
+    assert e.label_null_revenue(FACTS, "2024-10-24")[2] == "has_revenue"     # never null a company that files one
+    assert e.label_any(BANK_FACTS, "2024-10-20")[0] == label
+    assert e.label_any(FACTS, "2024-10-24")[0]["revenue"] == 1_234_000_000
+    assert e.verify(label, edgar.html_to_text(BANK_HTML)) == []
+
+
+def test_a_made_up_revenue_for_a_bank_is_wrong_and_says_why():
+    ex = {"label": {"period_end": "2024-09-30", "revenue": None, "net_income": 21_500_000, "eps_diluted": 1.12},
+          "distractors": {}}
+    assert e.score(e.target_json(ex["label"]), ex)["all_correct"]
+    s = e.score('{"period_end": "2024-09-30", "revenue": 1234000000, "net_income": 21500000, "eps_diluted": 1.12}',
+                ex)
+    assert not s["all_correct"] and s["revenue_error"] == "should_be_null"
+
+
+def test_instruction_has_no_example_number_to_copy():
+    assert not any(ch.isdigit() for ch in e.INSTRUCTION.replace("YYYY-MM-DD", ""))
+    assert "null if the company reports no total revenue line" in e.INSTRUCTION
+
+
+def test_build_null_revenue_adds_banks_and_keeps_the_v1_test_file(tmp_path, monkeypatch):
+    base = tmp_path / "earnings"
+    base.mkdir()
+    v1 = {"train.jsonl": [{"id": "A-1", "cik": 1}], "val.jsonl": [{"id": "A-2", "cik": 1}],
+          "test_earnings.jsonl": [{"id": "B-1", "cik": 2}, {"id": "B-2", "cik": 2}]}
+    for name, rows in v1.items():
+        (base / name).write_text("".join(json.dumps(r) + "\n" for r in rows))
+    banks = [{"cik": 100 + i, "ticker": f"BK{i}", "title": f"Bank {i}"} for i in range(40)]
+
+    class FakeClient:
+        def __init__(self, cache_dir):
+            pass
+
+        def companies(self):
+            return [{"cik": 1, "ticker": "A", "title": "A"}, {"cik": 50, "ticker": "SOFT", "title": "Software"}] + banks
+
+        def submissions(self, cik):
+            return {"sic": "7372" if cik == 50 else "6022"}
+
+        def companyfacts(self, cik):
+            return BANK_FACTS
+
+        def earnings_8ks(self, cik, since):
+            return [{"accession": f"{cik}-24-1", "filed": "2024-10-20"}, {"accession": f"{cik}-24-9", "filed": "2026-10-28"}]
+
+        def release_url(self, cik, acc):
+            return f"https://www.sec.gov/{cik}/{acc}.htm"
+
+        def release_text(self, url):
+            return edgar.html_to_text(BANK_HTML)
+
+    monkeypatch.setattr(edgar, "SECClient", FakeClient)
+    out = tmp_path / "earnings_v2"
+    stats = e.build_null_revenue(out, base, tmp_path / "raw", 100, "2019-01-01", "2026-09-30", 9000, per_company=3)
+    read = lambda n: [json.loads(l) for l in (out / n).read_text().splitlines()]   # noqa: E731
+    assert read("test_earnings.jsonl") == v1["test_earnings.jsonl"]           # earlier results stay comparable
+    added = sum(stats["null_revenue_examples"].values())
+    assert added == 40                                                        # one per bank: the 2026 one is past --until
+    assert len(read("train.jsonl")) == 1 + stats["null_revenue_examples"]["train"]
+    nulls = read("test_null.jsonl")
+    assert nulls and all(json.loads(r["target"])["revenue"] is None for r in nulls)
+    train_ciks = {r["cik"] for r in read("train.jsonl")}
+    assert not train_ciks & {r["cik"] for r in nulls} and 50 not in train_ciks   # by company; software skipped
