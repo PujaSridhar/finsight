@@ -114,8 +114,6 @@ instead of 1, releases up to 4,096 tokens instead of 3,072, and the checkpoint w
 
 ## Live: answering releases as they are filed
 
-> **TODO (after the first live runs):** link the public page here.
-
 The test set is the past. The live run watches SEC EDGAR for new earnings releases, answers each one within
 seconds to minutes of filing, and writes the answer down with its timestamp. Weeks later, when the company files
 the same quarter in its 10-Q, every answer is scored automatically against the official figures, and a public
@@ -153,6 +151,12 @@ so the model never saw a correct `null` during training; when a figure is missin
 instead. None of these 22 is in the like-for-like column, so they don't flatter or hurt it. The fix is in the
 data, not the prompt: add releases with a field that is legitimately absent, labeled `null`, and take the
 example number out of the instruction.
+
+**The fix, in progress.** A second dataset adds 588 training releases from 129 financial companies that report
+no total revenue, labeled `revenue: null`, split by company like the rest, and the instruction no longer carries
+an example number. 97 releases from 21 other such companies form a separate test set. The retrained model (v2)
+will be scored on that set and on the original 100 test releases, against the current model on both, and the
+two live days answered again; the results go here when they are in.
 
 ## What's interesting about it
 
